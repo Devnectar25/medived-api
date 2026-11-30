@@ -27,11 +27,14 @@ const REFUND_BLOCKED_UNTIL_QA = ['Return Approved', 'Return Processing', ...RETU
 // have a returned item and a replaced item travelling in the same parcel; once it is "Received at Homved"
 // the item status no longer says which is which, so QA, the -REP order and the refund use this column.
 // Items without it (older requests) fall back to the order-level return_type as before.
+// Check first: ALTER TABLE takes an exclusive lock on order_items even when the column already exists,
+// which would stall every order query while it waits — so it only runs when the column is missing.
 let requestTypeColumnReady = null;
 const ensureRequestTypeColumn = () => {
     if (!requestTypeColumnReady) {
         requestTypeColumnReady = pool
-            .query("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS request_type TEXT")
+            .query(`SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'order_items' AND column_name = 'request_type'`)
+            .then((res) => (res.rows.length ? null : pool.query("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS request_type TEXT")))
             .catch((err) => { requestTypeColumnReady = null; throw err; });
     }
     return requestTypeColumnReady;
@@ -110,10 +113,10 @@ const resolveParentOrderStatus = (items, existingOrderStatus) => {
     const totalItems = items.length;
     const cancelledCount = items.filter(i => ['Cancelled', 'CANCEL_APPROVED'].includes(i.status)).length;
     const cancelRequestedCount = items.filter(i => ['Cancellation Requested', 'CANCEL_REQUESTED'].includes(i.status)).length;
-    
+
     // 1. If every item is cancelled -> Cancelled
     if (cancelledCount === totalItems) return 'Cancelled';
-    
+
     // 2. If every item is either cancelled or cancellation requested -> Cancellation Requested
     if (cancelledCount + cancelRequestedCount === totalItems) return 'Cancellation Requested';
 
@@ -689,14 +692,15 @@ exports.getAllOrders = async (options = {}) => {
         paramIndex++;
     }
 
-    const countResult = await pool.query(`SELECT COUNT(*) ${baseQuery}`, params);
-    const totalCount = parseInt(countResult.rows[0].count);
+    // Count and page are independent: run them at the same time (each database round trip is slow)
+    const countPromise = pool.query(`SELECT COUNT(*) ${baseQuery}`, params);
+    countPromise.catch(() => {}); // awaited below; avoid an unhandled rejection while the page query runs
 
     const queryParams = [...params, limit, offset];
     // Exclude heavy base64 return photos from the list payload (loaded on demand via GET /orders/:id)
     const orderColumns = await getOrderListColumns();
 
-    const orderResult = await pool.query(
+    const orderPromise = pool.query(
         `SELECT ${orderColumns}, u.fullname as customer_name, u.emailid as customer_email, u.contactno as customer_phone, a.address_label, a.full_address, a.city, a.state, a.postal_code, a.is_default,
                 COALESCE(array_length(o.return_images, 1), 0) AS return_images_count,
                 ${REPLACEMENT_VALUE_SQL},
@@ -713,6 +717,8 @@ exports.getAllOrders = async (options = {}) => {
          LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
         queryParams
     );
+    const [countResult, orderResult] = await Promise.all([countPromise, orderPromise]);
+    const totalCount = parseInt(countResult.rows[0].count);
 
     return {
         orders: orderResult.rows,
@@ -727,9 +733,9 @@ exports.getCancelledOrders = async (options = {}) => {
     await ensureRequestTypeColumn();
 
     const queryParams = [];
-    let baseQuery = `FROM orders o 
-                     LEFT JOIN users u ON o.user_id = u.username 
-                     LEFT JOIN user_addresses a ON o.address_id = a.id 
+    let baseQuery = `FROM orders o
+                     LEFT JOIN users u ON o.user_id = u.username
+                     LEFT JOIN user_addresses a ON o.address_id = a.id
                      WHERE (
                         o.status IN ('CANCEL_REQUESTED', 'Cancelled', 'Refunded', 'Cancellation Requested', 'Returned', 'Received at Homved', 'Return Request Processing', 'Return Approved', 'Return Rejected', 'Return Processing', 'Return Collected', 'Restocked', 'Partially Returning', 'Return Requested')
                         OR o.is_returned_order = TRUE
@@ -745,7 +751,7 @@ exports.getCancelledOrders = async (options = {}) => {
                         (LOWER(o.payment_method) != 'cod' AND o.payment_status IN ('Paid', 'Refunded'))
                         OR o.is_returned_order = TRUE
                         OR o.return_type = 'Return'
-                        OR o.status LIKE 'Return%' 
+                        OR o.status LIKE 'Return%'
                         OR o.status IN ('Returned', 'Refunded', 'Received at Homved', 'Restocked', 'Partially Returning')
                         OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND (oi.status LIKE 'Return%' OR oi.status IN ('Returned', 'Refunded', 'Received at Homved', 'Restocked')))
                      )
@@ -769,12 +775,12 @@ exports.getCancelledOrders = async (options = {}) => {
                      AND (o.return_type != 'Replace' OR o.return_type IS NULL)
                      AND (o.status NOT LIKE 'Replace%' AND o.status != 'Replaced')
                      AND NOT EXISTS (
-                         SELECT 1 FROM order_items oi 
-                         WHERE oi.order_id = o.id 
+                         SELECT 1 FROM order_items oi
+                         WHERE oi.order_id = o.id
                            AND (oi.status LIKE 'Replace%' OR oi.status = 'Replaced')
                            AND NOT EXISTS (
-                               SELECT 1 FROM order_items oi2 
-                               WHERE oi2.order_id = o.id 
+                               SELECT 1 FROM order_items oi2
+                               WHERE oi2.order_id = o.id
                                  AND (oi2.status LIKE 'Return%' OR oi2.status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'Refunded'))
                            )
                      )`;
@@ -840,42 +846,48 @@ exports.getCancelledOrders = async (options = {}) => {
                                  WHERE order_id = o.id
                                    AND (status IN ('Return Request Processing', 'Return Requested', 'Return Approved', 'Return Processing', 'Return Collected', 'Received at Homved', 'Returned', 'Refunded', 'Restocked') OR status LIKE 'Return%')
                                    AND COALESCE(request_type, '') <> 'Replace' -- a replaced item in the same parcel is not refunded
+                                   AND status NOT IN ('Return QA Failed', 'Return Rejected') -- a product that failed QA / was rejected is not refunded
                                 ), 0
                             ),
                             NULLIF(o.refund_eligible_amount, 0),
                             o.total
                         )
                     ELSE
-                        COALESCE(
-                            NULLIF(o.refund_eligible_amount, 0),
-                            -- Whole order cancelled: the full amount paid (incl. shipping) is refunded,
-                            -- the same fallback the Razorpay refund uses (processRefund)
-                            CASE WHEN o.status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED') THEN ${cancellationRefundSql('o')} END,
-                            (SELECT ROUND(SUM(price * quantity), 2)
-                             FROM order_items
-                             WHERE order_id = o.id
-                               AND status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED')
-                            ),
-                            o.total
-                        )
+                        CASE
+                            WHEN LOWER(o.payment_method) = 'cod'
+                              OR COALESCE(o.payment_status, '') NOT IN ('Paid', 'Completed', 'Refunded', 'Partially Refunded')
+                            THEN 0
+                            ELSE COALESCE(
+                                NULLIF(o.refund_eligible_amount, 0),
+                                -- Whole order cancelled: the full amount paid (incl. shipping) is refunded,
+                                -- the same fallback the Razorpay refund uses (processRefund)
+                                CASE WHEN o.status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED') THEN ${cancellationRefundSql('o')} END,
+                                (SELECT ROUND(SUM(price * quantity), 2)
+                                 FROM order_items
+                                 WHERE order_id = o.id
+                                   AND status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED')
+                                ),
+                                o.total
+                            )
+                        END
                 END as refund_eligible_amount,
                 COALESCE(
                     (SELECT json_agg(i_data)
                      FROM (
-                         SELECT name, quantity, price, status FROM order_items 
+                         SELECT name, quantity, price, status FROM order_items
                          WHERE order_id = o.id AND (status = 'Cancelled' OR status = 'Returned' OR status = 'Return Approved' OR status = 'Return Request Processing' OR status = 'Cancellation Requested' OR status = 'Return Processing' OR status = 'Return Collected' OR status = 'Received at Homved' OR status = 'Restocked' OR status = 'Return Requested')
                      ) i_data
                     ), '[]'::json
                 ) as refund_items
          ${baseQuery}
-         ORDER BY 
-            CASE 
-              WHEN o.is_returned_order = TRUE 
+         ORDER BY
+            CASE
+              WHEN o.is_returned_order = TRUE
                    OR o.return_type IS NOT NULL
                    OR o.status LIKE 'Return%'
-                   OR o.status IN ('Cancelled', 'Partially Cancelled', 'Return Approved', 'Received at Homved', 'Returned', 'Refunded', 'Replace Approved', 'Replaced', 'Return Request Processing', 'Return Requested', 'Partially Returning', 'Return Processing', 'Return Collected') 
-                   OR EXISTS (SELECT 1 FROM order_items WHERE order_id = o.id AND (status LIKE 'Return%' OR status LIKE 'Replace%' OR status IN ('Cancelled', 'Returned', 'Refunded', 'Return Approved', 'Replace Approved', 'Replaced'))) THEN 1 
-              ELSE 2 
+                   OR o.status IN ('Cancelled', 'Partially Cancelled', 'Return Approved', 'Received at Homved', 'Returned', 'Refunded', 'Replace Approved', 'Replaced', 'Return Request Processing', 'Return Requested', 'Partially Returning', 'Return Processing', 'Return Collected')
+                   OR EXISTS (SELECT 1 FROM order_items WHERE order_id = o.id AND (status LIKE 'Return%' OR status LIKE 'Replace%' OR status IN ('Cancelled', 'Returned', 'Refunded', 'Return Approved', 'Replace Approved', 'Replaced'))) THEN 1
+              ELSE 2
             END ASC,
             o.updated_at DESC
          LIMIT $${paramOffsetIndex} OFFSET $${paramOffsetIndex + 1}`,
@@ -895,7 +907,7 @@ exports.getCancelledOrders = async (options = {}) => {
 
 exports.getCancelledOrdersStats = async () => {
     const result = await pool.query(
-        `SELECT 
+        `SELECT
             COUNT(*) FILTER (
                 WHERE (status IN ('CANCEL_REQUESTED', 'Cancelled', 'Refunded', 'Cancellation Requested', 'Returned', 'Received at Homved', 'Return Request Processing', 'Return Approved', 'Return Rejected', 'Return Processing', 'Return Collected', 'Restocked', 'Partially Returning', 'Return Requested')
                 OR is_returned_order = TRUE
@@ -915,7 +927,7 @@ exports.getCancelledOrdersStats = async () => {
                 AND (status NOT LIKE 'Replace%' AND status != 'Replaced')
             ) as total_cancelled,
             COUNT(*) FILTER (
-                WHERE (refund_status = 'Pending' OR refund_status IS NULL) 
+                WHERE (refund_status = 'Pending' OR refund_status IS NULL)
                 AND payment_status NOT IN ('Failed', 'Cancelled')
                 AND status NOT IN ('Return Rejected', 'Replace Rejected')
                 AND (
@@ -1021,7 +1033,7 @@ exports.getOrdersByUser = async (userId) => {
          FROM orders o
          LEFT JOIN user_addresses a ON o.address_id = a.id
          LEFT JOIN users u ON o.user_id = u.username
-         WHERE o.user_id = $1 
+         WHERE o.user_id = $1
            AND (o.payment_method = 'cod' OR o.payment_status = 'Paid' OR o.payment_type = 'Paid')
          ORDER BY o.created_at DESC`,
         [userId]
@@ -1278,7 +1290,7 @@ exports.requestReturnReplace = async (orderId, userId, data) => {
         const orderReturnType = hasOpenReturn ? 'Return' : type;
 
         await client.query(
-            `UPDATE orders 
+            `UPDATE orders
             SET status = $2::text,
                 original_status = CASE WHEN original_status IN ('Delivered', 'Replaced', 'Replacement Delivered') THEN original_status WHEN status IN ('Delivered', 'Replaced', 'Replacement Delivered') THEN status ELSE original_status END,
                 return_type = $3::text,
@@ -1390,7 +1402,7 @@ exports.requestItemCancellation = async (orderId, userId, data, isAdmin = false)
         await calculateCodBalanceDue(client, orderId);
 
         await client.query(
-            `UPDATE orders 
+            `UPDATE orders
             SET status = $6::text,
                 original_status = COALESCE(
                     original_status,
@@ -1455,8 +1467,11 @@ const mergeSplitOrRestoreOrderItems = async (client, orderId, requestedItems, re
                 continue;
             }
         }
+        const resetSql = reasonColumn === 'return_reason'
+            ? `status = $1::text, return_reason = NULL, request_type = NULL`
+            : `status = $1::text, ${reasonColumn} = NULL`;
         await client.query(
-            `UPDATE order_items SET status = $1::text, ${reasonColumn} = NULL WHERE id = $2::uuid`,
+            `UPDATE order_items SET ${resetSql} WHERE id = $2::uuid`,
             [restoredStatus, reqItem.id]
         );
     }
@@ -1589,6 +1604,7 @@ exports.withdrawCancellationRequest = async (orderId, userId, isAdmin = false, i
 };
 
 exports.withdrawReturnRequest = async (orderId, userId, isAdmin = false, itemIds = null) => {
+    await ensureRequestTypeColumn();
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
@@ -1712,14 +1728,25 @@ exports.withdrawReturnRequest = async (orderId, userId, isAdmin = false, itemIds
                 [orderId, nextOrderStatus, shouldClearRefundState]
             );
         } else {
+            // Mixed order: one request withdrawn, the other continues. If no return is left open (only the
+            // replacement remains), nothing is owed to the customer any more.
+            const returnStillOpen = remainingItems.some(isOpenReturnItem);
             await client.query(
                 `UPDATE orders
                  SET status = $2::text,
+                     return_type = CASE WHEN $3::boolean THEN return_type ELSE 'Replace' END,
+                     is_returned_order = CASE WHEN $3::boolean THEN is_returned_order ELSE FALSE END,
+                     refund_status = CASE WHEN NOT $3::boolean AND $4::boolean THEN NULL ELSE refund_status END,
                      updated_at = NOW()
                  WHERE id = $1::uuid`,
-                [orderId, nextOrderStatus]
+                [orderId, nextOrderStatus, returnStillOpen, shouldClearRefundState]
             );
         }
+        // Withdrawn items are plain delivered items again
+        await client.query(
+            `UPDATE order_items SET request_type = NULL WHERE order_id = $1::uuid AND status = 'Delivered' AND request_type IS NOT NULL`,
+            [orderId]
+        );
 
         await calculateCodBalanceDue(client, orderId);
         await client.query('COMMIT');
@@ -1738,7 +1765,7 @@ exports.getOrderStats = async () => {
     // Successful = COD (any status) OR Non-COD with payment processed (Paid/Completed)
     // Potential = Non-COD with payment NOT processed (Pending) — basically abandoned session
     const result = await pool.query(
-        `SELECT 
+        `SELECT
             COUNT(*) FILTER (WHERE payment_method = 'cod' OR payment_status = 'Paid' OR payment_type = 'Paid') as total,
             COUNT(*) FILTER (WHERE payment_method != 'cod' AND payment_status != 'Paid' AND (payment_type IS NULL OR payment_type != 'Paid')) as potential_users,
             COUNT(*) FILTER (WHERE (payment_method = 'cod' OR payment_status = 'Paid' OR payment_type = 'Paid') AND status NOT IN ('Cancelled', 'Returned', 'Refunded')) as active,
@@ -1968,7 +1995,7 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
 
                 if (stockAdjustment !== 0) {
                     await client.query(
-                        `UPDATE products 
+                        `UPDATE products
                          SET stock_quantity = stock_quantity + $2,
                              quantity = quantity + $2,
                              instock = (CASE WHEN stock_quantity + $2 > 0 THEN true ELSE instock END),
@@ -1990,33 +2017,36 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                 // All items cancelled -> update main order to status
                 status = 'Cancelled';
                 await client.query(
-                    `UPDATE orders 
-                     SET status = $2::text, 
-                         cancel_reason = CASE 
+                    `UPDATE orders
+                     SET status = $2::text,
+                         cancel_reason = CASE
                              -- Approving a customer's request keeps the reason they gave
                              WHEN status IN ('Cancellation Requested', 'CANCEL_REQUESTED') AND COALESCE(cancel_reason, '') NOT IN ('', 'Not specified') THEN cancel_reason
-                             WHEN $3::text IS NOT NULL AND $3::text <> '' THEN $3::text 
-                             ELSE COALESCE(cancel_reason, 'Not specified') 
+                             WHEN $3::text IS NOT NULL AND $3::text <> '' THEN $3::text
+                             ELSE COALESCE(cancel_reason, 'Not specified')
                          END,
                          cancelled_by = COALESCE($9::text, cancelled_by),
                          rejection_reason = NULL, -- an earlier rejected request no longer applies
-                         original_status = COALESCE(original_status, $4::text), 
+                         original_status = COALESCE(original_status, $4::text),
                          cancelled_at = NOW(),
                          updated_at = NOW(),
                          -- The rest of the order becomes refundable when it is actually cancelled (shipping included only
-                         -- if it had not been dispatched yet). A cancellation *request* adds nothing, so approving one adds it here.
+                         -- if it had not been dispatched yet). Unpaid COD / unpaid online cancellations add 0.
                          refund_eligible_amount = CASE
+                             WHEN LOWER(payment_method) = 'cod' THEN 0
+                             WHEN COALESCE($8::text, payment_status) IN ('Failed', 'Cancelled') THEN 0
+                             WHEN payment_status NOT IN ('Paid', 'Completed', 'Refunded', 'Partially Refunded') AND COALESCE($8::text, payment_status) NOT IN ('Paid', 'Completed', 'Refunded', 'Partially Refunded') THEN 0
                              WHEN status = 'Cancelled' THEN COALESCE(refund_eligible_amount, 0)
                              ELSE COALESCE(refund_eligible_amount, 0) + ${cancellationRefundSql()}
                          END,
                          refund_bank_account = COALESCE($5::text, refund_bank_account),
                          refund_ifsc_code = COALESCE($6::text, refund_ifsc_code),
                          refund_holder_name = COALESCE($7::text, refund_holder_name),
-                         refund_status = CASE 
-                             WHEN LOWER(payment_method) = 'cod' THEN NULL 
+                         refund_status = CASE
+                             WHEN LOWER(payment_method) = 'cod' THEN NULL
                              WHEN COALESCE($8::text, payment_status) IN ('Failed', 'Cancelled') THEN NULL
                              WHEN payment_status NOT IN ('Paid', 'Completed') AND COALESCE($8::text, payment_status) NOT IN ('Paid', 'Completed') THEN NULL
-                             ELSE COALESCE(refund_status, 'Pending') 
+                             ELSE COALESCE(refund_status, 'Pending')
                          END,
                          payment_status = CASE
                              WHEN COALESCE($8::text, payment_status) IN ('Failed', 'Cancelled') THEN COALESCE($8::text, payment_status)
@@ -2075,65 +2105,74 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                 // If remaining active items subtotal is 0 (all items cancelled/returned),
                 // preserve the original subtotal and total so the order record never displays ₹0.00!
                 const finalOrderSubtotal = (newSubtotal > 0) ? newSubtotal : originalOrderSubtotal;
-                const finalOrderTotal = (newSubtotal > 0) 
-                    ? Math.max(0, newSubtotal + parseFloat(oldOrder.shipping || 0) - discountAbsorbedByRemaining) 
+                const finalOrderTotal = (newSubtotal > 0)
+                    ? Math.max(0, newSubtotal + parseFloat(oldOrder.shipping || 0) - discountAbsorbedByRemaining)
                     : originalOrderTotal;
+
+                // A per-item return/replacement decision must not overwrite the whole order with that item's
+                // status: in a mixed order (one item returned, another replaced) rejecting the return would
+                // otherwise hide the approved replacement. The order status is resolved from all items.
+                const itemsAfterUpdate = (await client.query('SELECT * FROM order_items WHERE order_id = $1::uuid', [orderId])).rows;
+                const resolvedReverseStatus = resolveParentOrderStatus(itemsAfterUpdate, oldOrder.status) || status;
 
                 // Update order with new subtotal, discount, and re-calculate total
                 await client.query(
-                    `UPDATE orders SET 
+                    `UPDATE orders SET
                         initial_subtotal = COALESCE(initial_subtotal, subtotal),
                         original_total = COALESCE(original_total, total),
                         subtotal = $2::numeric,
                         discount_amount = $10::numeric,
                         total = $11::numeric,
-                        refund_eligible_amount = COALESCE(refund_eligible_amount, 0) + $9::numeric,
-                        status = CASE 
-                            WHEN $7::text = 'Cancelled' THEN 
-                                CASE 
+                        refund_eligible_amount = CASE
+                            WHEN payment_status NOT IN ('Paid', 'Completed', 'Refunded', 'Partially Refunded') THEN 0
+                            ELSE COALESCE(refund_eligible_amount, 0) + $9::numeric
+                        END,
+                        status = CASE
+                            WHEN $7::text = 'Cancelled' THEN
+                                CASE
                                     WHEN status = 'Cancellation Requested' THEN COALESCE(original_status, 'Confirmed')
-                                    ELSE status 
+                                    ELSE status
                                 END
                             WHEN $7::text = 'Cancellation Requested' THEN 'Cancellation Requested'
                             WHEN status = 'Cancellation Requested' THEN $7::text
                             WHEN $7::text IN (
-                                'Return Request Processing', 'Return Approved', 'Return Processing', 
-                                'Return Collected', 'Received at Homved', 'Returned', 'Refunded', 'Restocked', 
+                                'Return Request Processing', 'Return Approved', 'Return Processing',
+                                'Return Collected', 'Received at Homved',
                                 'Return Rejected', 'Return/Replace Pending',
                                 'Replace Requested', 'Replacement Request Processing', 'Replace Approved', 'Replace Rejected',
                                 'Replacement Processing', 'Replacement Shipped', 'Replacement Out for Delivery',
-                                'Delivered', 'Replaced',
                                 'Return Pickup Scheduled', 'Return Out for Pickup', 'Return In Transit',
                                 'Replace Pickup Scheduled', 'Replace Out for Pickup', 'Replace Collected', 'Replace In Transit'
-                            ) THEN $7::text
+                            ) THEN $12::text
+                            WHEN $7::text IN ('Returned', 'Refunded', 'Restocked', 'Delivered', 'Replaced') THEN $7::text
                             ELSE status
                         END,
-                        original_status = CASE 
+                        original_status = CASE
                             WHEN $7::text = 'Cancellation Requested' THEN COALESCE(original_status, status)
                             WHEN $7::text = 'Cancelled' THEN COALESCE(original_status, status)
                             WHEN status = 'Cancellation Requested' THEN NULL
                             ELSE original_status
                         END,
                         rejection_reason = CASE WHEN $7::text IN ('Cancelled', 'Cancellation Requested') THEN NULL ELSE rejection_reason END,
-                        cancel_reason = CASE 
-                            WHEN $8::text IS NOT NULL AND $8::text <> '' THEN $8::text 
-                            ELSE COALESCE(cancel_reason, 'Not specified') 
+                        cancel_reason = CASE
+                            WHEN $8::text IS NOT NULL AND $8::text <> '' THEN $8::text
+                            ELSE COALESCE(cancel_reason, 'Not specified')
                         END,
                         refund_bank_account = COALESCE($3::text, refund_bank_account),
                         refund_ifsc_code = COALESCE($4::text, refund_ifsc_code),
                         refund_holder_name = COALESCE($5::text, refund_holder_name),
                         refund_status = $6::text,
-                        payment_status = CASE 
+                        payment_status = CASE
                             WHEN $7::text = 'Delivered' AND LOWER(payment_method) = 'cod' AND payment_status NOT IN ('Refunded', 'Cancelled') THEN 'Paid'
                             ELSE payment_status
                         END,
-                        payment_type = CASE 
+                        payment_type = CASE
                             WHEN $7::text = 'Delivered' AND LOWER(payment_method) = 'cod' THEN 'Paid'
                             ELSE payment_type
                         END,
-                        delivered_at = CASE 
-                            WHEN $7::text = 'Delivered' AND delivered_at IS NULL THEN NOW() 
-                            ELSE delivered_at 
+                        delivered_at = CASE
+                            WHEN $7::text = 'Delivered' AND delivered_at IS NULL THEN NOW()
+                            ELSE delivered_at
                         END,
                         updated_at = NOW()
                      WHERE id = $1::uuid`,
@@ -2148,9 +2187,22 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                         cancelReason || null,                                                       // $8
                         refundValue,                                                                // $9
                         newDiscountAmount,                                                          // $10
-                        finalOrderTotal                                                             // $11
+                        finalOrderTotal,                                                            // $11
+                        resolvedReverseStatus                                                       // $12
                     ]
                 );
+
+                // The return part was decided and nothing is left to refund (e.g. return rejected while the
+                // replacement of another item continues): the order leaves the Refund Desk's active list
+                const hadReturn = itemsAfterUpdate.some((i) => i.request_type === 'Return' || (i.status || '').startsWith('Return'));
+                const nothingToRefund = !itemsAfterUpdate.some(isOpenReturnItem) && !itemsAfterUpdate.some((i) => ['Refunded', 'Returned', 'Return QA Passed'].includes(i.status));
+                if (hadReturn && nothingToRefund) {
+                    await client.query(
+                        `UPDATE orders SET refund_status = 'Rejected'
+                         WHERE id = $1::uuid AND COALESCE(refund_status, '') NOT IN ('Refunded', 'Completed')`,
+                        [orderId]
+                    );
+                }
 
                 // Once every requested item is rejected the order has nothing left to refund, so it
                 // leaves the Refund Desk's active list (it stays under the "Rejected" filter)
@@ -2171,22 +2223,24 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
         let updateParams;
 
         if (status === 'Cancelled' || status === 'Cancellation Requested' || status === 'CANCEL_REQUESTED') {
-            updateQuery = `UPDATE orders 
-                           SET status = $2::text, 
-                               cancel_reason = CASE 
+            updateQuery = `UPDATE orders
+                           SET status = $2::text,
+                               cancel_reason = CASE
                                    -- Approving a customer's request keeps the reason they gave
                                    WHEN status IN ('Cancellation Requested', 'CANCEL_REQUESTED') AND COALESCE(cancel_reason, '') NOT IN ('', 'Not specified') THEN cancel_reason
-                                   WHEN $3::text IS NOT NULL AND $3::text <> '' THEN $3::text 
-                                   ELSE COALESCE(cancel_reason, 'Not specified') 
+                                   WHEN $3::text IS NOT NULL AND $3::text <> '' THEN $3::text
+                                   ELSE COALESCE(cancel_reason, 'Not specified')
                                END,
                                cancelled_by = COALESCE($9::text, cancelled_by),
                          rejection_reason = NULL, -- an earlier rejected request no longer applies
-                               original_status = COALESCE(original_status, $4::text), 
+                               original_status = COALESCE(original_status, $4::text),
                                cancelled_at = NOW(),
                                updated_at = NOW(),
-                               -- Only an actual cancellation makes the order refundable; a request adds nothing
-                               -- (a declined request would otherwise leave a stale refund amount behind).
+                               -- Only an actual paid cancellation makes the order refundable; unpaid COD/unpaid orders add 0.
                                refund_eligible_amount = CASE
+                                   WHEN LOWER(payment_method) = 'cod' THEN 0
+                                   WHEN COALESCE($8::text, payment_status) IN ('Failed', 'Cancelled') THEN 0
+                                   WHEN payment_status NOT IN ('Paid', 'Completed', 'Refunded', 'Partially Refunded') AND COALESCE($8::text, payment_status) NOT IN ('Paid', 'Completed', 'Refunded', 'Partially Refunded') THEN 0
                                    WHEN $2::text IN ('Cancellation Requested', 'CANCEL_REQUESTED') THEN COALESCE(refund_eligible_amount, 0)
                                    WHEN status = 'Cancelled' THEN COALESCE(refund_eligible_amount, 0)
                                    ELSE COALESCE(refund_eligible_amount, 0) + ${cancellationRefundSql()}
@@ -2194,11 +2248,11 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                                refund_bank_account = COALESCE($5::text, refund_bank_account),
                                refund_ifsc_code = COALESCE($6::text, refund_ifsc_code),
                                refund_holder_name = COALESCE($7::text, refund_holder_name),
-                               refund_status = CASE 
-                                   WHEN LOWER(payment_method) = 'cod' THEN NULL 
+                               refund_status = CASE
+                                   WHEN LOWER(payment_method) = 'cod' THEN NULL
                                    WHEN COALESCE($8::text, payment_status) IN ('Failed', 'Cancelled') THEN NULL
                                    WHEN payment_status NOT IN ('Paid', 'Completed') AND COALESCE($8::text, payment_status) NOT IN ('Paid', 'Completed') THEN NULL
-                                   ELSE COALESCE(refund_status, 'Pending') 
+                                   ELSE COALESCE(refund_status, 'Pending')
                                END,
                                payment_status = CASE
                                    WHEN COALESCE($8::text, payment_status) IN ('Failed', 'Cancelled') THEN COALESCE($8::text, payment_status)
@@ -2259,7 +2313,7 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                 console.log(`[OrderService] Partial Return/Replace update for order ${orderId}, items: ${JSON.stringify(itemIds)}, newStatus: ${status}`);
                 const idsToUpdate = itemIds.map(i => typeof i === 'string' ? i : i.id);
                 await client.query(
-                    `UPDATE order_items 
+                    `UPDATE order_items
                      SET status = $2
                      WHERE order_id = $1::uuid AND id = ANY($3::uuid[])`,
                     [orderId, status, idsToUpdate]
@@ -2287,19 +2341,19 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                 refundStatusVal = 'Rejected';
             }
 
-            updateQuery = `UPDATE orders SET 
-                           status = $2::text, 
+            updateQuery = `UPDATE orders SET
+                           status = $2::text,
                            rejection_reason = COALESCE($3::text, rejection_reason),
                            refund_status = $4::text,
                            is_product_received = $5::boolean,
                            logistics_status = $6::text,
                            is_returned_order = CASE WHEN $2::text IN ('Return Approved', 'Returned', 'Received at Homved', 'Return Processing') THEN TRUE ELSE is_returned_order END,
-                           payment_status = CASE 
+                           payment_status = CASE
                                               WHEN $2::text = 'Refunded' THEN 'Refunded'
                                               WHEN $7::text IS NOT NULL THEN $7::text
-                                              ELSE payment_status 
+                                              ELSE payment_status
                                             END,
-                           updated_at = NOW() 
+                           updated_at = NOW()
                            WHERE id = $1::uuid RETURNING *`;
             updateParams = [
                 orderId,
@@ -2403,41 +2457,41 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
 
             // Revert requested items back to original status too
             await client.query(`
-                UPDATE order_items 
-                SET status = $2::text 
-                WHERE order_id = $1::uuid 
+                UPDATE order_items
+                SET status = $2::text
+                WHERE order_id = $1::uuid
                 AND status IN ('Return Requested', 'Replace Requested', 'Cancellation Requested', 'CANCEL_REQUESTED', 'CANCEL_APPROVED', 'Return Request Processing', 'Replacement Request Processing')
             `, [orderId, restoredStatus]);
 
-            updateQuery = `UPDATE orders SET 
+            updateQuery = `UPDATE orders SET
                            status = $2::text,
                            rejection_reason = $3::text,
-                           updated_at = NOW() 
+                           updated_at = NOW()
                            WHERE id = $1::uuid RETURNING *`;
             updateParams = [orderId, restoredStatus, cancelReason || 'Request rejected by Admin'];
 
             // Update local status variable so syncableStatuses logic below doesn't get confused
             status = restoredStatus;
         } else {
-            updateQuery = `UPDATE orders SET 
-                           status = $2::text, 
-                           original_status = CASE 
-                                              WHEN $2::text NOT IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'Return Approved', 'Returned', 'Refunded', 'Received at Homved') THEN $2::text 
-                                              ELSE original_status 
+            updateQuery = `UPDATE orders SET
+                           status = $2::text,
+                           original_status = CASE
+                                              WHEN $2::text NOT IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'Return Approved', 'Returned', 'Refunded', 'Received at Homved') THEN $2::text
+                                              ELSE original_status
                                             END,
-                           payment_status = CASE 
+                           payment_status = CASE
                                             WHEN $2::text = 'Delivered' AND LOWER(payment_method) = 'cod' AND payment_status NOT IN ('Refunded', 'Cancelled') THEN 'Paid'
                                             WHEN $2::text = 'Refunded' THEN 'Refunded'
                                             WHEN $3::text IS NOT NULL AND ($2::text != 'Delivered' OR LOWER(payment_method) = 'cod') THEN $3::text
-                                            ELSE payment_status 
+                                            ELSE payment_status
                                           END,
-                           payment_type = CASE 
+                           payment_type = CASE
                                           WHEN $2::text = 'Delivered' AND LOWER(payment_method) = 'cod' THEN 'Paid'
-                                          ELSE payment_type 
+                                          ELSE payment_type
                                         END,
-                           delivered_at = CASE 
-                                          WHEN $2::text = 'Delivered' AND delivered_at IS NULL THEN NOW() 
-                                          ELSE delivered_at 
+                           delivered_at = CASE
+                                          WHEN $2::text = 'Delivered' AND delivered_at IS NULL THEN NOW()
+                                          ELSE delivered_at
                                         END,
                            is_returned_order = CASE WHEN $2::text IN ('Returned', 'Return Approved', 'Received at Homved', 'Return Request Processing', 'Return Requested', 'Partially Returning', 'Return Processing', 'Return Collected') THEN TRUE ELSE is_returned_order END,
                            refund_status = CASE WHEN $2::text IN ('Returned', 'Return Approved', 'Return Request Processing', 'Return Requested', 'Partially Returning', 'Return Processing', 'Return Collected') THEN COALESCE(refund_status, 'Pending') ELSE refund_status END,
@@ -2453,22 +2507,22 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
         if (!itemIds || itemIds.length === 0) {
             if (status === 'Return Approved') {
                 await client.query(
-                    `UPDATE order_items 
-                     SET status = 'Return Approved' 
+                    `UPDATE order_items
+                     SET status = 'Return Approved'
                      WHERE order_id = $1 AND (status = 'Return Request Processing' OR status = 'Return Requested')`,
                     [orderId]
                 );
             } else if (status === 'Return Rejected') {
                 await client.query(
-                    `UPDATE order_items 
-                     SET status = 'Return Rejected' 
+                    `UPDATE order_items
+                     SET status = 'Return Rejected'
                      WHERE order_id = $1 AND (status = 'Return Request Processing' OR status = 'Return Requested')`,
                     [orderId]
                 );
             } else if (status === 'Replace Rejected') {
                 await client.query(
-                    `UPDATE order_items 
-                     SET status = 'Replace Rejected' 
+                    `UPDATE order_items
+                     SET status = 'Replace Rejected'
                      WHERE order_id = $1 AND (status = 'Replacement Request Processing' OR status = 'Replace Requested')`,
                     [orderId]
                 );
@@ -2497,8 +2551,8 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                 );
             } else if (status === 'Returned') {
                 await client.query(
-                    `UPDATE order_items 
-                     SET status = 'Returned' 
+                    `UPDATE order_items
+                     SET status = 'Returned'
                      WHERE order_id = $1 AND (status = 'Return Approved' OR status = 'Received at Homved' OR status = 'Return Request Processing' OR status = 'Return Requested' OR status = 'Delivered')`,
                     [orderId]
                 );
@@ -2512,20 +2566,20 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
             if (status === 'Delivered') {
                 console.log(`[OrderSync] Replacement order ${orderId} delivered. Syncing parent order ${targetParentOrderId} to Replaced.`);
                 await client.query(
-                    `UPDATE order_items 
-                     SET status = 'Replaced' 
-                     WHERE order_id = $1::uuid 
+                    `UPDATE order_items
+                     SET status = 'Replaced'
+                     WHERE order_id = $1::uuid
                        AND (status ILIKE '%replace%' OR status = 'Received at Homved' OR status = 'Delivered')`,
                     [targetParentOrderId]
                 );
                 const parentItemsRes = await client.query('SELECT * FROM order_items WHERE order_id = $1::uuid', [targetParentOrderId]);
                 const newParentStatus = resolveParentOrderStatus(parentItemsRes.rows, 'Replaced');
                 await client.query(
-                    `UPDATE orders 
-                     SET status = $2::text, 
-                         logistics_status = 'Delivered', 
-                         delivered_at = COALESCE(delivered_at, NOW()), 
-                         updated_at = NOW() 
+                    `UPDATE orders
+                     SET status = $2::text,
+                         logistics_status = 'Delivered',
+                         delivered_at = COALESCE(delivered_at, NOW()),
+                         updated_at = NOW()
                      WHERE id = $1::uuid`,
                     [targetParentOrderId, newParentStatus || 'Replaced']
                 );
@@ -2554,11 +2608,11 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
         // EXCEPTION: Do not sync items that are 'Cancelled' or in a Return/Replace process
         const syncableStatuses = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Out for Delivery', 'Delivered', 'Cancelled', 'Returned', 'Refunded'];
         const itemExcludedStatuses = [
-            'Cancelled', 'Returned', 'Refunded', 
+            'Cancelled', 'Returned', 'Refunded',
             'Cancellation Requested', 'CANCEL_REQUESTED', 'CANCEL_APPROVED', 'Cancellation Approved', 'Partially Cancelled',
-            'Return Request Processing', 'Replacement Request Processing', 
-            'Return Approved', 'Return Rejected', 'Replace Approved', 'Replace Rejected', 
-            'Return Processing', 'Return Collected', 'Received at Homved', 'Restocked', 
+            'Return Request Processing', 'Replacement Request Processing',
+            'Return Approved', 'Return Rejected', 'Replace Approved', 'Replace Rejected',
+            'Return Processing', 'Return Collected', 'Received at Homved', 'Restocked',
             'Replacement Processing', 'Replacement Shipped', 'Replacement Out for Delivery', 'Replaced'
         ];
 
@@ -2577,11 +2631,11 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                 // Only update non-cancelled, non-special items to forward status (e.g. Delivered).
                 console.log(`[OrderSync] Order ${orderId} has special/cancelled items. Protecting special items during lifecycle sync to ${status}.`);
                 await client.query(
-                    `UPDATE order_items 
-                     SET status = $1 
-                     WHERE order_id = $2 
+                    `UPDATE order_items
+                     SET status = $1
+                     WHERE order_id = $2
                        AND (status IS NULL OR (
-                           LOWER(status) NOT LIKE '%cancel%' 
+                           LOWER(status) NOT LIKE '%cancel%'
                            AND (LOWER(status) NOT LIKE '%return%' OR LOWER(status) LIKE '%reject%' OR LOWER(status) LIKE '%denied%')
                            AND (LOWER(status) NOT LIKE '%replace%' OR LOWER(status) LIKE '%reject%' OR LOWER(status) LIKE '%denied%')
                            AND LOWER(status) NOT LIKE '%refund%'
@@ -2605,11 +2659,11 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                 }
 
                 await client.query(
-                    `UPDATE order_items 
-                     SET status = $1 
-                     WHERE order_id = $2 
+                    `UPDATE order_items
+                     SET status = $1
+                     WHERE order_id = $2
                        AND (status IS NULL OR (
-                           LOWER(status) NOT LIKE '%cancel%' 
+                           LOWER(status) NOT LIKE '%cancel%'
                            AND (LOWER(status) NOT LIKE '%return%' OR LOWER(status) LIKE '%reject%' OR LOWER(status) LIKE '%denied%')
                            AND (LOWER(status) NOT LIKE '%replace%' OR LOWER(status) LIKE '%reject%' OR LOWER(status) LIKE '%denied%')
                            AND LOWER(status) NOT LIKE '%refund%'
@@ -2681,7 +2735,7 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
 
             for (const item of itemsResult.rows) {
                 await client.query(
-                    `UPDATE products 
+                    `UPDATE products
                      SET stock_quantity = stock_quantity + $2,
                          quantity = quantity + $2,
                          instock = true,
@@ -2710,7 +2764,7 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                     if (targetProductRes.rows.length > 0) {
                         const prodId = targetProductRes.rows[0].product_id;
                         await client.query(
-                            `UPDATE products 
+                            `UPDATE products
                              SET stock_quantity = stock_quantity + $2,
                                  quantity = quantity + $2,
                                  instock = true,
@@ -2736,7 +2790,7 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                 );
                 for (const item of itemsResult.rows) {
                     await client.query(
-                        `UPDATE products 
+                        `UPDATE products
                          SET stock_quantity = stock_quantity + $2,
                              quantity = quantity + $2,
                              instock = true,
@@ -2770,14 +2824,14 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
         if (status === 'Replacement Shipped' && oldStatus !== 'Replacement Shipped' && (!itemIds || itemIds.length === 0)) {
             console.log(`[INVENTORY AUTOMATION] Decrementing stock for replacement dispatch of order ${orderId}`);
             const replaceItemsRes = await client.query(
-                `SELECT product_id, quantity FROM order_items 
-                 WHERE order_id = $1::uuid 
+                `SELECT product_id, quantity FROM order_items
+                 WHERE order_id = $1::uuid
                  AND (status LIKE '%Replace%' OR status LIKE '%Replacement%')`,
                 [orderId]
             );
             for (const rItem of replaceItemsRes.rows) {
                 await client.query(
-                    `UPDATE products 
+                    `UPDATE products
                      SET stock_quantity = GREATEST(0, stock_quantity - $2),
                          quantity = GREATEST(0, quantity - $2),
                          instock = (CASE WHEN stock_quantity - $2 > 0 THEN true ELSE false END),
@@ -2960,23 +3014,23 @@ exports.updateRefundStatus = async (orderId, refundData) => {
         }
 
         const updateResult = await client.query(
-            `UPDATE orders 
-             SET refund_status = $2::text, 
-                 refund_admin_note = $3::text, 
+            `UPDATE orders
+             SET refund_status = $2::text,
+                 refund_admin_note = $3::text,
                  rejection_reason = CASE WHEN $2::text IN ('Rejected', 'Denied') THEN $3::text ELSE rejection_reason END,
                  refund_txn_id = COALESCE(NULLIF($4::text, ''), refund_txn_id),
                  refund_receipt_url = COALESCE(NULLIF($5::text, ''), refund_receipt_url),
                  refund_processed_at = CASE WHEN $2::text IN ('Completed', 'Refunded', 'Rejected', 'Denied') THEN NOW() ELSE refund_processed_at END,
                  refund_notification_sent = CASE WHEN $6::boolean = TRUE THEN TRUE ELSE refund_notification_sent END,
                  logistics_status = COALESCE($7::text, logistics_status),
-                 is_product_received = CASE 
-                                        WHEN $2::text IN ('Restocked') OR $7::text IN ('Received', 'Restocked', 'Received at Homved') THEN TRUE 
-                                        ELSE is_product_received 
+                 is_product_received = CASE
+                                        WHEN $2::text IN ('Restocked') OR $7::text IN ('Received', 'Restocked', 'Received at Homved') THEN TRUE
+                                        ELSE is_product_received
                                        END,
-                 payment_status = CASE 
+                 payment_status = CASE
                                      WHEN $2::text IN ('Completed', 'Refunded') AND NOT EXISTS (
-                                         SELECT 1 FROM order_items 
-                                         WHERE order_id = $1 
+                                         SELECT 1 FROM order_items
+                                         WHERE order_id = $1
                                            AND (status IS NULL OR status NOT IN (
                                                'Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'CANCEL_APPROVED',
                                                'Return Requested', 'Return Request Processing', 'Return Approved', 'Return Processing', 'Return Collected', 'Received at Homved', 'Returned', 'Refunded', 'Restocked', 'Return QA Passed',
@@ -2984,36 +3038,36 @@ exports.updateRefundStatus = async (orderId, refundData) => {
                                            ))
                                      ) THEN 'Refunded'
                                      WHEN $2::text IN ('Completed', 'Refunded') THEN 'Paid'
-                                     ELSE payment_status 
+                                     ELSE payment_status
                                    END,
-                 status = CASE 
+                 status = CASE
                             WHEN $2::text IN ('Completed', 'Refunded', 'Success') AND NOT EXISTS (
-                                SELECT 1 FROM order_items 
-                                WHERE order_id = $1 
+                                SELECT 1 FROM order_items
+                                WHERE order_id = $1
                                   AND (status IS NULL OR status NOT IN (
                                       'Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'CANCEL_APPROVED',
                                       'Return Requested', 'Return Request Processing', 'Return Approved', 'Return Processing', 'Return Collected', 'Received at Homved', 'Returned', 'Refunded', 'Restocked', 'Return QA Passed',
                                       'Replaced'
                                   ))
-                            ) THEN 'Refunded' 
+                            ) THEN 'Refunded'
                             WHEN $2::text IN ('Rejected', 'Denied') AND (return_type = 'Replace' OR status ILIKE '%Replace%') THEN 'Replace Rejected'
                             WHEN $2::text IN ('Rejected', 'Denied') AND (is_returned_order = TRUE OR delivered_at IS NOT NULL OR status ILIKE '%Return%') THEN 'Return Rejected'
                             WHEN $2::text IN ('Rejected', 'Denied', 'Restocked') AND NOT EXISTS (
-                                SELECT 1 FROM order_items 
-                                WHERE order_id = $1 
+                                SELECT 1 FROM order_items
+                                WHERE order_id = $1
                                   AND (status IS NULL OR status NOT IN (
                                       'Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'CANCEL_APPROVED',
                                       'Return Requested', 'Return Request Processing', 'Return Approved', 'Return Processing', 'Return Collected', 'Received at Homved', 'Returned', 'Refunded', 'Restocked', 'Return QA Passed',
                                       'Replaced'
                                   ))
                             ) THEN 'Cancelled'
-                            ELSE status 
+                            ELSE status
                           END,
                  refund_bank_account = COALESCE($8::text, refund_bank_account),
                  refund_ifsc_code = COALESCE($9::text, refund_ifsc_code),
                  refund_holder_name = COALESCE($10::text, refund_holder_name),
-                 updated_at = NOW() 
-             WHERE id = $1 
+                 updated_at = NOW()
+             WHERE id = $1
              RETURNING *`,
             [orderId, refundStatus, adminNote, finalTxnId || null, receiptUrl || null, notifyCustomer === true, refundData.logisticsStatus || null, refundData.bankDetails?.accountNumber || null, refundData.bankDetails?.ifscCode || null, refundData.bankDetails?.holderName || null]
         );
@@ -3024,7 +3078,7 @@ exports.updateRefundStatus = async (orderId, refundData) => {
         // Synchronize return item statuses on refund completion/restocking
         if (transitioningToFinal) {
             await client.query(
-                `UPDATE order_items 
+                `UPDATE order_items
                  SET status = 'Refunded'
                  WHERE order_id = $1 AND (status = 'Return Approved' OR status = 'Received at Homved' OR status = 'Return Request Processing' OR status = 'Return Requested' OR status = 'Return QA Passed')
                    AND COALESCE(request_type, '') <> 'Replace'`,
@@ -3046,10 +3100,10 @@ exports.updateRefundStatus = async (orderId, refundData) => {
             );
         } else if (['Rejected', 'Denied'].includes(refundStatus)) {
             await client.query(
-                `UPDATE order_items 
-                 SET status = CASE 
-                     WHEN status LIKE '%Replace%' THEN 'Replace Rejected' 
-                     ELSE 'Return Rejected' 
+                `UPDATE order_items
+                 SET status = CASE
+                     WHEN status LIKE '%Replace%' THEN 'Replace Rejected'
+                     ELSE 'Return Rejected'
                  END
                  WHERE order_id = $1 AND (status = 'Return Request Processing' OR status = 'Return Requested' OR status = 'Replacement Request Processing' OR status = 'Replace Requested' OR status = 'Return Approved' OR status = 'Replace Approved')`,
                 [orderId]
@@ -3064,8 +3118,8 @@ exports.updateRefundStatus = async (orderId, refundData) => {
         if (reachedReceived) {
             // FIX: Scope restocking strictly to returned / refunded items
             const itemsResult = await client.query(
-                `SELECT product_id, quantity FROM order_items 
-                 WHERE order_id = $1 
+                `SELECT product_id, quantity FROM order_items
+                 WHERE order_id = $1
                    AND status IN ('Returned', 'Refunded', 'Restocked', 'Received at Homved', 'Return QA Passed')`,
                 [orderId]
             );
@@ -3073,7 +3127,7 @@ exports.updateRefundStatus = async (orderId, refundData) => {
 
             for (const item of itemsResult.rows) {
                 await client.query(
-                    `UPDATE products 
+                    `UPDATE products
                      SET stock_quantity = stock_quantity + $2,
                          quantity = quantity + $2,
                          instock = true,
@@ -3089,7 +3143,7 @@ exports.updateRefundStatus = async (orderId, refundData) => {
             try {
                 const fullOrder = await exports.getOrderById(orderId);
                 const refundAmt = Math.round(fullOrder?.refundAmount || fullOrder?.total || 0);
-                const customMsg = adminNote 
+                const customMsg = adminNote
                     ? `Hi ${fullOrder?.shippingAddress?.firstName || 'Customer'}, your refund of ₹${refundAmt} for Order #${fullOrder?.orderNumber} is marked as ${refundStatus}. Note: ${adminNote}`
                     : `Hi ${fullOrder?.shippingAddress?.firstName || 'Customer'}, refund of ₹${refundAmt} for your Order #${fullOrder?.orderNumber} has been updated to ${refundStatus}.`;
                 await whatsappService.sendOrderUpdateNotification(fullOrder, (refundStatus === 'Completed' || refundStatus === 'Refunded') ? 'Refunded' : refundStatus, customMsg);
@@ -3149,8 +3203,8 @@ exports.reorderOrder = async (orderId, userId) => {
                     `INSERT INTO cart_items (user_id, product_id, quantity, updated_at)
                      VALUES ($1, $2::integer, $3::integer, NOW())
                      ON CONFLICT (user_id, product_id)
-                     DO UPDATE SET 
-                        quantity = EXCLUDED.quantity, 
+                     DO UPDATE SET
+                        quantity = EXCLUDED.quantity,
                         updated_at = NOW()`,
                     [userId, item.product_id, quantity]
                 );
@@ -3207,8 +3261,8 @@ exports.restockOrder = async (orderId) => {
 
         // 2. Fetch order items that are actually in return lifecycle
         const itemsResult = await client.query(
-            `SELECT product_id, quantity FROM order_items 
-             WHERE order_id = $1 
+            `SELECT product_id, quantity FROM order_items
+             WHERE order_id = $1
                AND status IN ('Return Requested', 'Return Request Processing', 'Return Approved', 'Return Collected', 'Received at Homved', 'Returned', 'Refunded', 'Restocked', 'Return QA Passed')`,
             [orderId]
         );
@@ -3218,7 +3272,7 @@ exports.restockOrder = async (orderId) => {
         // 3. Increment stock for each item
         for (const item of itemsResult.rows) {
             await client.query(
-                `UPDATE products 
+                `UPDATE products
                  SET stock_quantity = stock_quantity + $2,
                      quantity = quantity + $2,
                      instock = true,
@@ -3230,13 +3284,13 @@ exports.restockOrder = async (orderId) => {
 
         // 4. Update order statuses
         const updateResult = await client.query(
-            `UPDATE orders 
+            `UPDATE orders
              SET status = 'Returned',
                  refund_status = 'Restocked',
                  refund_admin_note = COALESCE(refund_admin_note || ' ', '') || 'Items manually restocked by admin.',
                  refund_processed_at = NOW(),
                  updated_at = NOW()
-             WHERE id = $1 
+             WHERE id = $1
              RETURNING *`,
             [orderId]
         );
@@ -3266,7 +3320,7 @@ exports.updateOrderItemStatus = async (orderId, itemId, status) => {
         if (status === 'Replacement Shipped') {
             const item = result.rows[0];
             await client.query(
-                `UPDATE products 
+                `UPDATE products
                  SET stock_quantity = GREATEST(0, stock_quantity - $2),
                      quantity = GREATEST(0, quantity - $2),
                      instock = (CASE WHEN stock_quantity - $2 > 0 THEN true ELSE false END),
@@ -3322,8 +3376,8 @@ exports.getOrderApprovalMode = async (forceRefresh = false) => {
 exports.setOrderApprovalMode = async (mode) => {
     const validMode = mode === 'manual' ? 'manual' : 'automatic';
     await pool.query(
-        `INSERT INTO app_settings (key, value, updated_at) 
-         VALUES ('order_approval_mode', $1, NOW()) 
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('order_approval_mode', $1, NOW())
          ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
         [validMode]
     );
@@ -3376,7 +3430,7 @@ exports.updateOrderAddress = async (orderId, addressData) => {
     const newPhone = (phone || contactno || '').trim();
     if (userId && (newName || newPhone)) {
         await pool.query(
-            `UPDATE users 
+            `UPDATE users
              SET fullname = COALESCE(NULLIF($1, ''), fullname),
                  contactno = COALESCE(NULLIF($2, ''), contactno)
              WHERE username = $3`,
@@ -3458,8 +3512,9 @@ const createReplacementOrderTx = async (client, parentOrder) => {
                 OR status LIKE '%Replace%'
             )
               AND COALESCE(request_type, '') <> 'Return'
+              AND status NOT IN ('Replace QA Failed', 'Replace Rejected')
         `, [orderId]);
-        
+
         if (itemsRes.rows.length === 0) {
             throw new Error(`Cannot create replacement order for #${parentOrder.order_number}: No items are approved for replacement.`);
         }
@@ -3530,7 +3585,7 @@ const createReplacementOrderTx = async (client, parentOrder) => {
  *  - Replace + pass → 'Replace QA Passed' (-REP replacement order auto-created for dispatch)
  *  - Replace + fail → 'Replace QA Failed' (replacement rejected, reason shown to customer)
  */
-exports.recordQaInspection = async (orderId, { passed, notes, checkedBy } = {}) => {
+exports.recordQaInspection = async (orderId, { passed, notes, checkedBy, itemResults = null } = {}) => {
     await ensureRequestTypeColumn();
     const client = await pool.connect();
     try {
@@ -3546,11 +3601,6 @@ exports.recordQaInspection = async (orderId, { passed, notes, checkedBy } = {}) 
             throw err;
         }
         const cleanNotes = (notes || '').trim();
-        if (!passed && !cleanNotes) {
-            const err = new Error('Please provide the reason why the parcel failed QA.');
-            err.statusCode = 400;
-            throw err;
-        }
 
         // Items in this reverse shipment, split by their own request type: one parcel can hold a returned item
         // (→ refund) and a replaced item (→ -REP order). Older items without request_type follow the order.
@@ -3561,24 +3611,40 @@ exports.recordQaInspection = async (orderId, { passed, notes, checkedBy } = {}) 
         const affected = itemsRes.rows.filter(i => cycleItemStatuses.includes(i.status));
         const returnItems = affected.filter(i => itemRequestType(i, orderIsReplace) === 'Return');
         const replaceItems = affected.filter(i => itemRequestType(i, orderIsReplace) === 'Replace');
-        const outcome = passed ? 'Passed' : 'Failed';
-
-        if (returnItems.length > 0) {
-            await client.query(`UPDATE order_items SET status = $2::text WHERE id = ANY($1::uuid[])`, [returnItems.map(i => i.id), `Return QA ${outcome}`]);
+        // Each product can have its own result (one passes, another fails); default: the parcel's result
+        const passedOf = (i) => (itemResults && itemResults[String(i.id)] !== undefined ? !!itemResults[String(i.id)] : !!passed);
+        const anyFailed = affected.some((i) => !passedOf(i)) || (affected.length === 0 && !passed);
+        if (anyFailed && !cleanNotes) {
+            const err = new Error('Please provide the reason why the parcel (or a product in it) failed QA.');
+            err.statusCode = 400;
+            throw err;
         }
-        if (replaceItems.length > 0) {
-            await client.query(`UPDATE order_items SET status = $2::text WHERE id = ANY($1::uuid[])`, [replaceItems.map(i => i.id), `Replace QA ${outcome}`]);
-        }
+        const setStatus = async (items, status) => {
+            if (items.length) await client.query(`UPDATE order_items SET status = $2::text WHERE id = ANY($1::uuid[])`, [items.map(i => i.id), status]);
+        };
+        const returnPassed = returnItems.filter(passedOf), returnFailed = returnItems.filter((i) => !passedOf(i));
+        const replacePassed = replaceItems.filter(passedOf), replaceFailed = replaceItems.filter((i) => !passedOf(i));
+        await setStatus(returnPassed, 'Return QA Passed');
+        await setStatus(returnFailed, 'Return QA Failed');
+        await setStatus(replacePassed, 'Replace QA Passed');
+        await setStatus(replaceFailed, 'Replace QA Failed');
 
-        // Order status: a returned item (refund to settle) takes precedence; the replaced item is tracked by its
-        // own status and the -REP order.
-        const isReplace = returnItems.length === 0 && (replaceItems.length > 0 || orderIsReplace);
-        const newStatus = `${isReplace ? 'Replace' : 'Return'} QA ${outcome}`;
+        // Order status: a passed return (refund to settle) takes precedence, then a passed replacement (-REP
+        // order); if nothing passed, the failure of the return (or of the replacement).
+        const newStatus = returnPassed.length ? 'Return QA Passed'
+            : replacePassed.length ? 'Replace QA Passed'
+            : returnFailed.length ? 'Return QA Failed'
+            : replaceFailed.length ? 'Replace QA Failed'
+            : `${orderIsReplace ? 'Replace' : 'Return'} QA ${passed ? 'Passed' : 'Failed'}`;
+        const isReplace = newStatus.startsWith('Replace');
+        const qaStatus = !anyFailed ? 'Passed' : affected.some(passedOf) ? 'Partial' : 'Failed';
+        // Refund: pending if a returned product passed; rejected if every returned product failed
+        const refundStatusAfterQa = returnItems.length === 0 ? null : (returnPassed.length ? 'Pending' : 'Rejected');
 
         // Failed QA: product is not resellable → undo the stock restore done on "Received at Homved".
-        // Only returns are restocked on receipt (replacement units never are), and only the returned items.
-        if (!passed && order.is_product_received && returnItems.length > 0) {
-            for (const item of returnItems) {
+        // Only returns are restocked on receipt (replacement units never are), and only the failed returned items.
+        if (order.is_product_received && returnFailed.length > 0) {
+            for (const item of returnFailed) {
                 await client.query(
                     `UPDATE products
                      SET stock_quantity = GREATEST(0, stock_quantity - $2),
@@ -3600,19 +3666,15 @@ exports.recordQaInspection = async (orderId, { passed, notes, checkedBy } = {}) 
                 qa_checked_at = NOW(),
                 qa_checked_by = $5::text,
                 rejection_reason = CASE WHEN $6::boolean THEN rejection_reason ELSE $4::text END,
-                refund_status = CASE
-                    WHEN $7::boolean AND $6::boolean THEN 'Pending'
-                    WHEN $7::boolean AND NOT $6::boolean THEN 'Rejected'
-                    ELSE refund_status
-                END,
+                refund_status = COALESCE($7::text, refund_status),
                 updated_at = NOW()
              WHERE id = $1::uuid`,
-            [orderId, newStatus, passed ? 'Passed' : 'Failed', cleanNotes || null, checkedBy || null, !!passed, !isReplace]
+            [orderId, newStatus, qaStatus, cleanNotes || null, checkedBy || null, !anyFailed, refundStatusAfterQa]
         );
 
         // Replaced item(s) passed QA → create the -REP order for dispatch (also in a mixed order)
         let replacementOrderRecord = null;
-        if ((isReplace || replaceItems.length > 0) && passed) {
+        if (replacePassed.length > 0 || (affected.length === 0 && isReplace && passed)) {
             const existingRep = await client.query('SELECT * FROM orders WHERE parent_order_id = $1', [orderId]);
             replacementOrderRecord = existingRep.rows[0] || await createReplacementOrderTx(client, order);
         }
@@ -3620,11 +3682,11 @@ exports.recordQaInspection = async (orderId, { passed, notes, checkedBy } = {}) 
         await client.query('COMMIT');
 
         const updatedOrder = await exports.getOrderById(orderId);
-        try {
-            await whatsappService.sendOrderUpdateNotification(updatedOrder, newStatus);
-        } catch (notifyErr) {
-            console.error('[QA] Notification failed:', notifyErr.message);
-        }
+        // Notify the customer in the background: the QA result is already saved, and a slow or unresponsive
+        // WhatsApp API must not keep the admin's request hanging (the service call has no timeout)
+        Promise.resolve()
+            .then(() => whatsappService.sendOrderUpdateNotification(updatedOrder, newStatus))
+            .catch((notifyErr) => console.error('[QA] Notification failed:', notifyErr && notifyErr.message));
 
         return {
             order: updatedOrder,
@@ -3677,7 +3739,7 @@ exports.calculateOrderRefundBreakdown = async (orderId) => {
         const itemPrice = parseFloat(it.price || 0);
         const itemQty = parseInt(it.quantity || 1);
         const itemGross = Math.round(itemPrice * itemQty * 100) / 100;
-        
+
         // Proportional discount
         const propDiscount = initialSubtotal > 0 ? Math.round(((itemGross / initialSubtotal) * totalDiscount) * 100) / 100 : 0;
         const itemNetValue = Math.max(0, itemGross - propDiscount);

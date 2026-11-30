@@ -82,11 +82,14 @@ exports.lookupPincode = async (pincode) => {
 // Orders point at a user_addresses row (orders.address_id). So that deleting or editing a saved
 // address never changes an order's shipping address, a row that an order uses is never deleted or
 // overwritten: deleting hides it from the user's list (is_deleted), editing saves a new row.
+// Check first: ALTER TABLE takes an exclusive lock even when the column already exists, which would stall
+// every address/order query while it waits — so it only runs when the column is missing.
 let deletedColumnReady = null;
 const ensureDeletedColumn = () => {
     if (!deletedColumnReady) {
         deletedColumnReady = pool
-            .query("ALTER TABLE public.user_addresses ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE")
+            .query(`SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'user_addresses' AND column_name = 'is_deleted'`)
+            .then((res) => (res.rows.length ? null : pool.query("ALTER TABLE public.user_addresses ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE")))
             .catch((err) => { deletedColumnReady = null; throw err; });
     }
     return deletedColumnReady;

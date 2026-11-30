@@ -30,7 +30,7 @@ exports.getAllOrders = async (req, res) => {
         const dateTo = req.query.dateTo;
 
         let result = await orderService.getAllOrders({ limit, offset, status, paymentStatus, type, userName, orderNumber, paymentType, dateFrom, dateTo });
-        
+
         const totalPages = Math.ceil(result.totalCount / limit) || 1;
         let currentPage = page;
 
@@ -222,11 +222,11 @@ exports.downloadInvoice = async (req, res) => {
         }
 
         const pdfBuffer = await invoiceService.generateInvoicePDF(id);
-        
+
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename="HOMVED_INV_${order.order_number}.pdf"`);
         res.setHeader('Content-Length', pdfBuffer.length);
-        
+
         res.end(pdfBuffer);
     } catch (error) {
         console.error('Invoice Error:', error);
@@ -279,15 +279,23 @@ exports.updateRefundStatus = async (req, res) => {
 exports.recordQaInspection = async (req, res) => {
     try {
         const { id } = req.params;
-        const { result, notes } = req.body || {};
-        if (!['pass', 'fail'].includes(result)) {
+        const { result, notes, items } = req.body || {};
+        // Optional per-product results: [{ id, result: 'pass' | 'fail' }] — one parcel can hold a product that
+        // passes and one that fails QA. Without it, `result` applies to the whole parcel as before.
+        const perItem = Array.isArray(items) && items.length > 0 ? items : null;
+        if (perItem && perItem.some((i) => !i || !i.id || !['pass', 'fail'].includes(i.result))) {
+            return res.status(400).json({ success: false, message: 'Each item needs an id and a result of "pass" or "fail"' });
+        }
+        if (!perItem && !['pass', 'fail'].includes(result)) {
             return res.status(400).json({ success: false, message: 'result must be "pass" or "fail"' });
         }
+        const itemResults = perItem ? Object.fromEntries(perItem.map((i) => [String(i.id), i.result === 'pass'])) : null;
+        const allPassed = perItem ? perItem.every((i) => i.result === 'pass') : result === 'pass';
         const checkedBy = req.user?.username || req.user?.emailid || req.user?.id || 'admin';
-        const data = await orderService.recordQaInspection(id, { passed: result === 'pass', notes, checkedBy: String(checkedBy) });
+        const data = await orderService.recordQaInspection(id, { passed: allPassed, notes, checkedBy: String(checkedBy), itemResults });
         res.status(200).json({
             success: true,
-            message: result === 'pass' ? 'Parcel passed QA inspection' : 'Parcel failed QA inspection',
+            message: allPassed ? 'Parcel passed QA inspection' : (perItem && perItem.some((i) => i.result === 'pass') ? 'QA recorded per product' : 'Parcel failed QA inspection'),
             data
         });
     } catch (error) {
