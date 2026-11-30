@@ -108,14 +108,16 @@ exports.verifyPayment = async (verificationData, internalOrderId, userId) => {
         } catch (e) {}
         const newStatus = approvalMode === 'manual' ? 'Pending' : 'Confirmed';
 
+        // Only an order still waiting for its payment moves to Confirmed/Pending; an order that has already
+        // progressed (shipped, delivered, return requested…) keeps its status
         const orderResult = await client.query(
-            `UPDATE orders 
-             SET status = $3, 
-                 payment_status = 'Paid', 
+            `UPDATE orders
+             SET status = CASE WHEN status IS NULL OR status = 'Pending' THEN $3 ELSE status END,
+                 payment_status = CASE WHEN payment_status IN ('Refunded', 'Partially Refunded') THEN payment_status ELSE 'Paid' END,
                  payment_type = 'Paid',
                  razorpay_payment_id = $2,
-                 updated_at = NOW() 
-             WHERE id = $1 
+                 updated_at = NOW()
+             WHERE id = $1
              RETURNING *`,
             [internalOrderId, razorpay_payment_id, newStatus]
         );
@@ -173,13 +175,16 @@ exports.handleWebhook = async (payload, signature) => {
                     } catch (e) {}
                     const webhookStatus = webhookApprovalMode === 'manual' ? 'Pending' : 'Confirmed';
 
+                    // Razorpay webhooks can arrive late or be retried — after the order was already delivered or a
+                    // return was requested. Only an order still waiting for its payment moves to Confirmed/Pending;
+                    // otherwise just the payment is recorded and the order keeps its status.
                     await client.query(
-                        `UPDATE orders 
-                         SET status = $3, 
-                             payment_status = 'Paid', 
+                        `UPDATE orders
+                         SET status = CASE WHEN status IS NULL OR status = 'Pending' THEN $3 ELSE status END,
+                             payment_status = CASE WHEN payment_status IN ('Refunded', 'Partially Refunded') THEN payment_status ELSE 'Paid' END,
                              payment_type = 'Paid',
                              razorpay_payment_id = $2,
-                             updated_at = NOW() 
+                             updated_at = NOW()
                          WHERE id = $1`,
                         [order.id, razorpayPaymentId, webhookStatus]
                     );

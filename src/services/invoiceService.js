@@ -40,10 +40,10 @@ const isInvoiceEligibleStatus = (status) => {
 };
 
 const INVOICE_ELIGIBLE_STATUSES = [
-    'Delivered', 
-    'Replaced', 
-    'Replacement Delivered', 
-    'Return Rejected', 
+    'Delivered',
+    'Replaced',
+    'Replacement Delivered',
+    'Return Rejected',
     'Replace Rejected',
     'Return Request Rejected',
     'Replacement Request Rejected',
@@ -77,74 +77,42 @@ const isItemReturned = (item) => {
 const isItemReturnedOrCancelled = (item) => {
     return isItemCancelled(item) || isItemReturned(item);
 };
+// A product in an open (or finished) return / replacement flow; a rejected request or failed QA leaves the
+// product with the customer, and a delivered replacement counts as kept.
+const isInReverseFlow = (status) => {
+    if (!status) return false;
+    const s = String(status).trim().toLowerCase();
+    if (s === 'delivered' || s === 'replaced' || s === 'replacement delivered') return false;
+    if (s.includes('reject') || s.includes('denied') || s.includes('qa failed')) return false;
+    return s.includes('return') || s.includes('refund') || s.includes('replace') || s === 'received at homved' || s === 'restocked';
+};
+/** The customer kept this product: not cancelled and not (being) returned / replaced. */
+const isKeptForInvoice = (item) => {
+    const status = typeof item === 'string' ? item : (item && item.status);
+    if (isItemCancelled(typeof item === 'string' ? item : (item || {}))) return false;
+    return !isInReverseFlow(status);
+};
+exports.isKeptForInvoice = isKeptForInvoice;
+
+// Invoice rule: the order was delivered and the customer kept at least one product. The invoice lists only
+// the kept products (returned / cancelled ones and products still in a return or replacement are left out).
+// Same rule as the storefront (isInvoiceAvailable in reactshop-home/src/lib/orderView.ts).
 exports.isInvoiceEligible = async (order) => {
     if (!order) return false;
     let items = order.items || [];
     if (typeof items === 'string') { try { items = JSON.parse(items); } catch { items = []; } }
 
-    const isReplacement = order.is_replacement === true;
-
-    // 1. If it's a replacement shipment (-REP order), it MUST be delivered to customer
-    if (isReplacement) {
+    // Replacement shipment (-REP order): once it reaches the customer
+    if (order.is_replacement === true) {
         return isInvoiceEligibleStatus(order.status) || Boolean(order.delivered_at);
     }
 
-    // 2. No invoice while a return or replacement request is open, or once items were returned / refunded.
-    //    Only a delivered order, or one whose replacement was delivered, gets an invoice. A request that was
-    //    rejected (or failed QA) leaves the product with the customer, so it does not block the invoice.
-    //    Same rule as the storefront (isInvoiceAvailable in reactshop-home/src/lib/orderView.ts).
-    const isInReverseFlow = (status) => {
-        if (!status) return false;
-        const s = String(status).trim().toLowerCase();
-        if (s === 'delivered' || s === 'replaced' || s === 'replacement delivered') return false;
-        if (s.includes('reject') || s.includes('denied') || s.includes('qa failed')) return false;
-        return s.includes('return') || s.includes('refund') || s.includes('replace') || s === 'received at homved' || s === 'restocked';
-    };
-
-    if (isInReverseFlow(order.status)) {
-        return false;
-    }
-    if (items.some(i => isInReverseFlow(typeof i === 'string' ? i : i.status))) {
-        return false;
-    }
-    // The customer asked for a refused return to be reviewed: the request is open again
-    if (['In-Review', 'Processing'].includes(order.refund_status)) {
-        return false;
-    }
-    if ((order.return_type === 'Replace' || order.returnType === 'Replace') && 
-        !['replaced', 'replacement delivered', 'delivered'].includes(String(order.status).toLowerCase())) {
-        return false;
-    }
-
-    // 3. Check if there is an active (undelivered) replacement child order in DB
-    try {
-        const repRes = await pool.query(`
-            SELECT status, logistics_status FROM orders
-            WHERE (parent_order_id = $1 OR original_order_id = $1)
-              AND (is_replacement = TRUE OR order_number LIKE '%-REP')
-            ORDER BY created_at DESC LIMIT 1
-        `, [order.id]);
-        if (repRes.rows.length > 0) {
-            const childStatus = (repRes.rows[0].status || '').toLowerCase();
-            const childLogistics = (repRes.rows[0].logistics_status || '').toLowerCase();
-            const isChildDelivered = childStatus === 'delivered' || childLogistics === 'delivered' || childStatus === 'replaced';
-            if (!isChildDelivered) {
-                return false; // Replacement product not delivered yet!
-            }
-        }
-    } catch (e) {
-        console.warn('Error checking child replacement status in isInvoiceEligible:', e);
-    }
-
-    // 4. Must have been delivered originally
-    const wasDelivered = Boolean(order.delivered_at) || 
-                         isInvoiceEligibleStatus(order.status) || 
+    const wasDelivered = Boolean(order.delivered_at) ||
+                         isInvoiceEligibleStatus(order.status) ||
                          items.some(i => isInvoiceEligibleStatus(typeof i === 'string' ? i : i.status));
     if (!wasDelivered) return false;
 
-    // 5. Must have at least one active item (not cancelled or returned)
-    const hasKeptItems = items.length === 0 ? true : items.some(i => !isItemReturnedOrCancelled(typeof i === 'string' ? i : (i.status || i)));
-    return hasKeptItems;
+    return items.length === 0 ? true : items.some(isKeptForInvoice);
 };
 
 /**
@@ -159,7 +127,7 @@ exports.generateInvoiceHTML = async (orderId) => {
 
     // 2. Fetch user details for contact info
     const userResult = await pool.query(
-        'SELECT username, emailid, contactno FROM users WHERE username = $1', 
+        'SELECT username, emailid, contactno FROM users WHERE username = $1',
         [order.user_id]
     );
     const user = userResult.rows[0] || {};
@@ -169,7 +137,8 @@ exports.generateInvoiceHTML = async (orderId) => {
     if (typeof rawItems === 'string') {
         try { rawItems = JSON.parse(rawItems); } catch { rawItems = []; }
     }
-    const activeItems = rawItems.filter(item => !isItemReturnedOrCancelled(item));
+    // The invoice covers only the products the customer kept
+    const activeItems = order.is_replacement ? rawItems : rawItems.filter(isKeptForInvoice);
 
     if (activeItems.length === 0 && !order.is_replacement) {
         throw new Error(`Cannot generate invoice: All items in order #${order.order_number} have been returned or cancelled.`);
@@ -197,17 +166,16 @@ exports.generateInvoiceHTML = async (orderId) => {
         }
     }
 
-    const hasCancellationAdjustment = effectiveCancellationSum > 0;
-    const hasReturnAdjustment = effectiveReturnedSum > 0;
-    const hasAdjustments = hasCancellationAdjustment || hasReturnAdjustment;
+    // Returned / cancelled products are not on the invoice, so there are no adjustment rows either
+    const hasCancellationAdjustment = false;
+    const hasReturnAdjustment = false;
+    const hasAdjustments = false;
 
-    const originalSubtotal = (orderInitialSubtotal > 0)
-        ? orderInitialSubtotal
-        : (activeItemsSum + effectiveCancellationSum + effectiveReturnedSum);
+    const originalSubtotal = activeItemsSum;
 
     // Subtotal strictly reflects kept/active products
-    const subtotal = activeItemsSum > 0 
-        ? activeItemsSum 
+    const subtotal = activeItemsSum > 0
+        ? activeItemsSum
         : (orderCurrentSubtotal > 0 ? orderCurrentSubtotal : originalSubtotal);
 
     const originalDiscount = parseFloat(order.discount_amount || 0);
@@ -218,8 +186,8 @@ exports.generateInvoiceHTML = async (orderId) => {
     const isGstEnabled = !!storeSettings.gst?.enabled || parseFloat(order.gst_amount || 0) > 0;
     const gstRate = parseFloat(storeSettings.gst?.defaultRate || 18);
     const orderGstAmount = parseFloat(order.gst_amount || 0);
-    const taxAmount = orderGstAmount > 0 
-        ? orderGstAmount 
+    const taxAmount = orderGstAmount > 0
+        ? orderGstAmount
         : (isGstEnabled ? (subtotal * (gstRate / 100)) : 0);
 
     const cardSurcharge = parseFloat(order.card_surcharge || 0);
@@ -229,7 +197,7 @@ exports.generateInvoiceHTML = async (orderId) => {
 
     // Calculate tax-inclusive subtotal if needed or just use as is
     // For this template, we'll follow the provided subtotal - discount = total logic
-    
+
     const createdAt = new Date(order.created_at);
     const dueDate = new Date(createdAt);
     dueDate.setDate(createdAt.getDate() + 15);
@@ -282,7 +250,7 @@ exports.generateInvoiceHTML = async (orderId) => {
             console.warn('Error fetching replacement child order number:', e);
         }
     }
-    
+
     // 4. Load the logo and convert to base64
     let logoBase64 = '';
     const possibleLogoPaths = [
@@ -376,12 +344,12 @@ exports.generateInvoiceHTML = async (orderId) => {
         userAddress: resolvedUserAddress || 'N/A',
         userPhone: resolvedUserPhone,
         paymentMethod: order.payment_method ? order.payment_method.toUpperCase() : 'N/A',
-        items: rawItems.map(item => {
+        items: activeItems.map(item => {
             const isCancelled = isItemCancelled(item);
             const isReturned = isItemReturned(item);
             const itemStatus = String(item.status || '').trim().toLowerCase();
             const isReplaced = !isCancelled && !isReturned && (
-                itemStatus === 'replaced' || 
+                itemStatus === 'replaced' ||
                 itemStatus === 'replacement delivered' ||
                 String(order.status || '').toLowerCase() === 'replaced' ||
                 (Boolean(replacementChildNumber) && itemStatus.includes('replace'))
@@ -414,7 +382,7 @@ exports.generateInvoiceHTML = async (orderId) => {
         hasDiscount: discountAmount > 0,
         couponCode: order.coupon_code || '',
         discount: (discountAmount > 0 && subtotal > 0) ? ((discountAmount / subtotal) * 100).toFixed(0) : 0,
-        discountLabel: (order.coupon_code && (order.coupon_code.toUpperCase().includes('BOGO') || order.coupon_code.toUpperCase().includes('FREE'))) 
+        discountLabel: (order.coupon_code && (order.coupon_code.toUpperCase().includes('BOGO') || order.coupon_code.toUpperCase().includes('FREE')))
             ? `BOGO Offer Applied`
             : `Discount (${(discountAmount > 0 && subtotal > 0) ? ((discountAmount / subtotal) * 100).toFixed(0) : 0}%)`,
         discountAmount: discountAmount.toFixed(2),
@@ -470,8 +438,8 @@ exports.generateInvoiceHTML = async (orderId) => {
  */
 exports.generateInvoicePDF = async (orderId) => {
     const html = await exports.generateInvoiceHTML(orderId);
-    
-    /* 
+
+    /*
     // OLD CODE - FAILS ON VERCEL
     const browser = await puppeteer.launch({
         headless: 'new',
@@ -523,7 +491,7 @@ exports.generateInvoicePDF = async (orderId) => {
                 executablePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
             }
         }
-        
+
         browser = await puppeteer.launch({
             args: isProd ? chromium.args : ['--no-sandbox', '--disable-setuid-sandbox'],
             defaultViewport: chromium.defaultViewport,
@@ -532,10 +500,10 @@ exports.generateInvoicePDF = async (orderId) => {
         });
 
         const page = await browser.newPage();
-        
+
         // Set the HTML content
         await page.setContent(html, { waitUntil: 'networkidle0' });
-        
+
         // Generate PDF buffer
         const pdfBuffer = await page.pdf({
             format: 'A4',

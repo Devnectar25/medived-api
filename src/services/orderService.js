@@ -959,6 +959,12 @@ const healReplacedOrders = async (match, param) => {
               AND r.status = 'Delivered'
               AND ${match}
               AND p.status != 'Replaced'
+              -- not while another product's return is still open (refund to settle) in a mixed order
+              AND NOT EXISTS (
+                  SELECT 1 FROM order_items oi WHERE oi.order_id = p.id
+                    AND ((oi.status LIKE 'Return%' AND oi.status NOT IN ('Return Rejected', 'Return QA Failed'))
+                         OR (oi.status = 'Received at Homved' AND oi.request_type = 'Return'))
+              )
         `, [param]);
         await pool.query(`
             UPDATE order_items
@@ -2573,7 +2579,10 @@ exports.updateOrderStatus = async (orderId, status, cancelReason = null, bankDet
                     [targetParentOrderId]
                 );
                 const parentItemsRes = await client.query('SELECT * FROM order_items WHERE order_id = $1::uuid', [targetParentOrderId]);
-                const newParentStatus = resolveParentOrderStatus(parentItemsRes.rows, 'Replaced');
+                // Mixed order: another product's return is still open (e.g. "Return QA Passed", refund pending) —
+                // the order follows that return so the refund stays visible; it is not a finished "Replaced" order yet
+                const openReturnItem = parentItemsRes.rows.find(isOpenReturnItem);
+                const newParentStatus = openReturnItem ? openReturnItem.status : resolveParentOrderStatus(parentItemsRes.rows, 'Replaced');
                 await client.query(
                     `UPDATE orders
                      SET status = $2::text,
@@ -3033,8 +3042,7 @@ exports.updateRefundStatus = async (orderId, refundData) => {
                                          WHERE order_id = $1
                                            AND (status IS NULL OR status NOT IN (
                                                'Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'CANCEL_APPROVED',
-                                               'Return Requested', 'Return Request Processing', 'Return Approved', 'Return Processing', 'Return Collected', 'Received at Homved', 'Returned', 'Refunded', 'Restocked', 'Return QA Passed',
-                                               'Replaced'
+                                               'Return Requested', 'Return Request Processing', 'Return Approved', 'Return Processing', 'Return Collected', 'Received at Homved', 'Returned', 'Refunded', 'Restocked', 'Return QA Passed'
                                            ))
                                      ) THEN 'Refunded'
                                      WHEN $2::text IN ('Completed', 'Refunded') THEN 'Paid'
