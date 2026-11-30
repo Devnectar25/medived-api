@@ -52,7 +52,72 @@ const mapProduct = (p) => {
     };
 };
 
+// ── Storefront product list (GET /products?active=true, no paging/filters) ──
+// The query itself takes a few ms, but every database round trip is slow (~0.5 s) and the full rows are
+// large, so a cold load took ~3 s. The list is kept in memory and served stale-while-revalidate: requests
+// always get the last loaded list immediately; once it is older than PUBLIC_LIST_TTL_MS a background reload
+// starts. Product writes clear the public cache → the list reloads at once and requests wait for the new
+// data, so edits show up immediately. Only the columns the product cards/filters use are fetched
+// (detail-only fields like benefits, usage, directions come from GET /products/:id).
+const PUBLIC_LIST_TTL_MS = 30 * 1000;
+const PUBLIC_LIST_SQL = `
+    SELECT p.product_id, p.productname, p.brand, p.category_id, p.subcategory_id, p.shortdescription, p.description,
+           p.price, p.originalprice, p.discount, p.expiryinfo, p.rating, p.reviews, p.image, p.product_images,
+           p.instock, p.quantity, p.stock_quantity, p.promoted, p.active, p.updated_at, p.medicine_size, p.gst_rate,
+           c.name as category_name, b.name as brand_name, sc.name as subcategory_name
+    FROM products p
+    LEFT JOIN category c ON p.category_id = c.category_id
+    LEFT JOIN brand b ON p.brand = b.brand_id
+    LEFT JOIN subcategory sc ON p.subcategory_id = sc.srno
+    WHERE p.active = true
+    ORDER BY
+        CASE WHEN (p.instock = true AND COALESCE(p.stock_quantity, p.quantity, 0) > 0) THEN 0 ELSE 1 END ASC,
+        p.updated_at DESC,
+        p.product_id DESC`;
+const publicList = { products: null, loadedAt: 0, inflight: null, generation: 0, mustWait: true };
+const loadPublicList = () => {
+    if (!publicList.inflight) {
+        const generation = publicList.generation;
+        const load = pool.query(PUBLIC_LIST_SQL).then((result) => {
+            const products = result.rows.map(mapProduct);
+            // A product write during the load cleared the list: keep only data loaded after it
+            if (generation === publicList.generation) {
+                publicList.products = products;
+                publicList.loadedAt = Date.now();
+                publicList.mustWait = false;
+            }
+            return products;
+        });
+        publicList.inflight = load;
+        load.catch(() => {}).finally(() => { if (publicList.inflight === load) publicList.inflight = null; });
+    }
+    return publicList.inflight;
+};
+const getPublicList = async () => {
+    if (publicList.products && !publicList.mustWait) {
+        if (Date.now() - publicList.loadedAt > PUBLIC_LIST_TTL_MS) {
+            loadPublicList().catch((err) => console.warn('[ProductService] Background product list reload failed:', err.message));
+        }
+        return publicList.products.map((p) => ({ ...p }));
+    }
+    return (await loadPublicList()).map((p) => ({ ...p }));
+};
+publicCache.onClear(() => {
+    publicList.generation++;
+    publicList.mustWait = true;
+    publicList.inflight = null;
+    loadPublicList().catch(() => {});
+});
+// Warm the list when the API starts so the first visitor does not wait
+setTimeout(() => loadPublicList().catch((err) => console.warn('[ProductService] Product list warm-up failed:', err.message)), 0);
+
 exports.getAllProducts = async (page, limit, active, search, category_id, brand_id, stock_status) => {
+    // Storefront full list: served from the in-memory list above
+    const noFilters = !(search && search.toString().trim()) && !category_id && !brand_id && (!stock_status || stock_status === 'all');
+    if (active === 'true' && noFilters && !(page && limit)) {
+        return getPublicList();
+    }
+
     let whereClauses = [];
     let params = [];
     let paramIdx = 1;
@@ -429,6 +494,28 @@ exports.bulkDelete = async (ids) => {
     return results;
 };
 
+const removeCartItemsForProducts = async (ids) => {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    const numericIds = ids.map(id => parseInt(id, 10)).filter(id => !isNaN(id));
+    if (numericIds.length === 0) return;
+    await pool.query("DELETE FROM cart_items WHERE product_id = ANY($1::integer[])", [numericIds]).catch(() => {});
+};
+
+const cleanupRemovedProductReferences = async (ids) => {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    const numericIds = ids.map(id => parseInt(id, 10)).filter(id => !isNaN(id));
+    if (numericIds.length === 0) return;
+    const stringIds = numericIds.map(id => id.toString());
+
+    await pool.query("DELETE FROM wishlist WHERE product_id = ANY($1::integer[])", [numericIds]).catch(() => {});
+    await pool.query("DELETE FROM review WHERE productid = ANY($1::integer[])", [numericIds]).catch(() => {});
+    await pool.query("DELETE FROM coupon_products WHERE product_id = ANY($1::integer[])", [numericIds]).catch(() => {});
+    await pool.query("DELETE FROM whatsapp_campaign_products WHERE product_id = ANY($1::integer[])", [numericIds]).catch(() => {});
+    await pool.query("DELETE FROM cart_items WHERE product_id = ANY($1::integer[])", [numericIds]).catch(() => {});
+    await pool.query("DELETE FROM favorites WHERE productid = ANY($1::varchar[])", [stringIds]).catch(() => {});
+    await pool.query("DELETE FROM chatbot_product_clicks WHERE product_id = ANY($1::varchar[])", [stringIds]).catch(() => {});
+};
+
 exports.deleteProduct = async (id) => {
     // 1. Get product to find image folder
     const currentRes = await pool.query("SELECT product_images, image FROM products WHERE product_id = $1::integer", [id]);
@@ -455,6 +542,8 @@ exports.deleteProduct = async (id) => {
         }
     }
 
+    await cleanupRemovedProductReferences([id]);
+
     const result = await pool.query("DELETE FROM products WHERE product_id = $1::integer RETURNING *", [id]);
     return result.rows[0];
 };
@@ -466,7 +555,11 @@ exports.toggleProductStatus = async (id) => {
         WHERE product_id = $1::integer 
         RETURNING *
     `, [id]);
-    return result.rows[0] ? mapProduct(result.rows[0]) : null;
+    const updated = result.rows[0] ? mapProduct(result.rows[0]) : null;
+    if (updated && !updated.active) {
+        await removeCartItemsForProducts([id]);
+    }
+    return updated;
 };
 
 exports.bulkUpdateStatus = async (ids, active) => {
@@ -478,6 +571,9 @@ exports.bulkUpdateStatus = async (ids, active) => {
         `UPDATE products SET active = $1, updated_at = NOW() WHERE product_id = ANY($2::integer[]) RETURNING *`,
         [Boolean(active), numericIds]
     );
+    if (!active) {
+        await removeCartItemsForProducts(numericIds);
+    }
     return result.rows.map(mapProduct);
 };
 
@@ -916,15 +1012,7 @@ exports.deleteImportHistory = async (id) => {
     let deletedCount = 0;
     if (productIds.length > 0) {
         // 1. Clean up references in all related tables to guarantee complete deletion and prevent foreign key blocks
-        await pool.query("DELETE FROM wishlist WHERE product_id = ANY($1::integer[])", [productIds]).catch(() => {});
-        await pool.query("DELETE FROM review WHERE productid = ANY($1::integer[])", [productIds]).catch(() => {});
-        await pool.query("DELETE FROM coupon_products WHERE product_id = ANY($1::integer[])", [productIds]).catch(() => {});
-        await pool.query("DELETE FROM whatsapp_campaign_products WHERE product_id = ANY($1::integer[])", [productIds]).catch(() => {});
-        await pool.query("DELETE FROM cart_items WHERE product_id = ANY($1::integer[])", [productIds]).catch(() => {});
-        
-        const stringIds = productIds.map(x => x.toString());
-        await pool.query("DELETE FROM favorites WHERE productid = ANY($1::varchar[])", [stringIds]).catch(() => {});
-        await pool.query("DELETE FROM chatbot_product_clicks WHERE product_id = ANY($1::varchar[])", [stringIds]).catch(() => {});
+        await cleanupRemovedProductReferences(productIds);
 
         // 2. Delete products from main products table
         const delRes = await pool.query(

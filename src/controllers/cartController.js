@@ -20,7 +20,7 @@ exports.addToCart = async (req, res) => {
         const item = await cartService.addToCart(userId, productId, quantity || 1, !!setMode);
         res.status(200).json({ success: true, data: item });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        res.status(error.statusCode || 500).json({ success: false, message: error.message });
     }
 };
 
@@ -35,7 +35,7 @@ exports.instantCheckout = async (req, res) => {
         const item = await cartService.addToCart(userId, productId, quantity || 1, true);
         res.status(200).json({ success: true, data: item });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        res.status(error.statusCode || 500).json({ success: false, message: error.message });
     }
 };
 
@@ -49,7 +49,17 @@ exports.updateQuantity = async (req, res) => {
         const item = await cartService.updateQuantity(userId, productId, quantity);
         res.status(200).json({ success: true, data: item });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+exports.validateCartProducts = async (req, res) => {
+    try {
+        const { productIds } = req.body || {};
+        const validProducts = await cartService.validateCartProducts(productIds);
+        res.status(200).json({ success: true, data: validProducts });
+    } catch (error) {
+        res.status(error.statusCode || 500).json({ success: false, message: error.message });
     }
 };
 

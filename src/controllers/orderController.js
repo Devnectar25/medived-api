@@ -350,7 +350,45 @@ exports.requestItemCancellation = async (req, res) => {
         res.status(200).json({ success: true, data: result });
     } catch (error) {
         console.error('[OrderController] requestItemCancellation error:', error);
-        res.status(500).json({ success: false, message: error.message });
+        res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+exports.withdrawCancellationRequest = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const userId = req.user.id;
+        const isAdmin = req.user.role === 'admin';
+        const itemIds = Array.isArray(req.body?.itemIds) ? req.body.itemIds : null;
+        console.log(`[OrderController] withdrawCancellationRequest: ID=${id}, User=${userId}, isAdmin=${isAdmin}`);
+        const result = await orderService.withdrawCancellationRequest(id, userId, isAdmin, itemIds);
+        res.status(200).json({
+            success: true,
+            message: 'Cancellation request withdrawn successfully.',
+            data: result
+        });
+    } catch (error) {
+        console.error('[OrderController] withdrawCancellationRequest error:', error);
+        res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    }
+};
+
+exports.withdrawReturnRequest = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const userId = req.user.id;
+        const isAdmin = req.user.role === 'admin';
+        const itemIds = Array.isArray(req.body?.itemIds) ? req.body.itemIds : null;
+        console.log(`[OrderController] withdrawReturnRequest: ID=${id}, User=${userId}, isAdmin=${isAdmin}`);
+        const result = await orderService.withdrawReturnRequest(id, userId, isAdmin, itemIds);
+        res.status(200).json({
+            success: true,
+            message: 'Return request withdrawn successfully.',
+            data: result
+        });
+    } catch (error) {
+        console.error('[OrderController] withdrawReturnRequest error:', error);
+        res.status(error.statusCode || 500).json({ success: false, message: error.message });
     }
 };
 

@@ -89,20 +89,26 @@ exports.isInvoiceEligible = async (order) => {
         return isInvoiceEligibleStatus(order.status) || Boolean(order.delivered_at);
     }
 
-    // 2. Check if the parent order or its items are currently undergoing replacement
-    const isStatusInReplacementProgress = (status) => {
+    // 2. No invoice while a return or replacement request is open, or once items were returned / refunded.
+    //    Only a delivered order, or one whose replacement was delivered, gets an invoice. A request that was
+    //    rejected (or failed QA) leaves the product with the customer, so it does not block the invoice.
+    //    Same rule as the storefront (isInvoiceAvailable in reactshop-home/src/lib/orderView.ts).
+    const isInReverseFlow = (status) => {
         if (!status) return false;
         const s = String(status).trim().toLowerCase();
         if (s === 'delivered' || s === 'replaced' || s === 'replacement delivered') return false;
         if (s.includes('reject') || s.includes('denied') || s.includes('qa failed')) return false;
-        if (s.includes('replace') || s.includes('replacement') || s === 'received at homved') return true;
-        return false;
+        return s.includes('return') || s.includes('refund') || s.includes('replace') || s === 'received at homved' || s === 'restocked';
     };
 
-    if (isStatusInReplacementProgress(order.status)) {
+    if (isInReverseFlow(order.status)) {
         return false;
     }
-    if (items.some(i => isStatusInReplacementProgress(typeof i === 'string' ? i : i.status))) {
+    if (items.some(i => isInReverseFlow(typeof i === 'string' ? i : i.status))) {
+        return false;
+    }
+    // The customer asked for a refused return to be reviewed: the request is open again
+    if (['In-Review', 'Processing'].includes(order.refund_status)) {
         return false;
     }
     if ((order.return_type === 'Replace' || order.returnType === 'Replace') && 

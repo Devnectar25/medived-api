@@ -33,7 +33,9 @@ router.patch('/:id/items/:itemId/status', authorize('admin'), orderController.up
 router.patch('/:id/refund-status', authorize('admin'), orderController.updateRefundStatus);
 
 router.post('/:id/return-request', orderController.requestReturnReplace);
+router.post('/:id/withdraw-return', orderController.withdrawReturnRequest);
 router.post('/:id/cancel-item', orderController.requestItemCancellation);
+router.post('/:id/withdraw-cancellation', orderController.withdrawCancellationRequest);
 router.post('/:id/refund-review', orderController.requestRefundReview);
 router.patch('/:id/refund-review', authorize('admin'), orderController.decideRefundReview);
 router.post('/:id/replacement/create-order', authorize('admin'), orderController.confirmReceivedAndCreateReplacement);
