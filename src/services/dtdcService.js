@@ -539,22 +539,8 @@ exports.trackShipment = async (trackingNumber) => {
                 const targetParentId = delOrder.parent_order_id || delOrder.original_order_id;
                 if ((delOrder.is_replacement || delOrder.order_number?.endsWith('-REP')) && targetParentId) {
                     console.log(`[DTDC] Replacement shipment delivered for tracking ${trackingNumber}. Syncing parent order ${targetParentId} to Replaced.`);
-                    await pool.query(
-                        `UPDATE order_items 
-                         SET status = 'Replaced' 
-                         WHERE order_id = $1::uuid 
-                           AND (status ILIKE '%replace%' OR status = 'Received at Homved')`,
-                        [targetParentId]
-                    );
-                    await pool.query(
-                        `UPDATE orders 
-                         SET status = 'Replaced', 
-                             logistics_status = 'Delivered',
-                             delivered_at = COALESCE(delivered_at, NOW()),
-                             updated_at = NOW() 
-                         WHERE id = $1::uuid`,
-                        [targetParentId]
-                    );
+                    // Only the rows this -REP replaced; the parent order follows any return still open
+                    await require('./orderService').syncParentFromReplacement(delOrder.id, targetParentId, 'Delivered');
                 }
             }
         } catch (dbErr) {

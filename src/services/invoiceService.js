@@ -88,8 +88,10 @@ const isInReverseFlow = (status) => {
 };
 /** The customer kept this product: not cancelled and not (being) returned / replaced. */
 const isKeptForInvoice = (item) => {
-    const status = typeof item === 'string' ? item : (item && item.status);
-    if (isItemCancelled(typeof item === 'string' ? item : (item || {}))) return false;
+    const status = String((typeof item === 'string' ? item : (item && item.status)) || '').trim().toLowerCase();
+    // Decided by the status only: approving a return/replacement also writes a note into cancel_reason
+    // ("Approved by Admin"), which must not make a kept / replaced product look cancelled
+    if (status.includes('cancel')) return false;
     return !isInReverseFlow(status);
 };
 exports.isKeptForInvoice = isKeptForInvoice;
@@ -120,7 +122,7 @@ exports.isInvoiceEligible = async (order) => {
  * @param {string|number} orderId - The database ID of the order.
  * @returns {Promise<string>} - Compiled HTML string.
  */
-exports.generateInvoiceHTML = async (orderId) => {
+exports.getInvoiceData = async (orderId) => {
     // 1. Fetch order details with joined address info
     const order = await orderService.getOrderById(orderId);
     if (!order) throw new Error('Order not found');
@@ -193,7 +195,15 @@ exports.generateInvoiceHTML = async (orderId) => {
     const cardSurcharge = parseFloat(order.card_surcharge || 0);
     const codCharge = parseFloat(order.cod_charge || 0);
     const cardSurchargeRate = parseFloat(storeSettings.cardSurcharge?.rate || 2.0);
-    const total = Math.max(0, subtotal + shippingFee - discountAmount);
+    // Total = what the customer pays for the kept products: products + shipping + COD fee + card surcharge
+    // + GST charged on top of the price (orders.gst_amount; 0 when GST is included in the price, in which case
+    // the GST row is informational) − discount. GST and the card surcharge are a share of the products, so
+    // when some products were returned/cancelled only the kept products' share is charged; the COD fee is flat.
+    const fullItemsSum = rawItems.reduce((sum, item) => sum + ((parseFloat(item.price) || 0) * (parseInt(item.quantity) || 1)), 0);
+    const keptShare = fullItemsSum > 0 && !order.is_replacement ? Math.min(1, activeItemsSum / fullItemsSum) : 1;
+    const chargedGst = Math.round(orderGstAmount * keptShare * 100) / 100;
+    const chargedCardSurcharge = Math.round(cardSurcharge * keptShare * 100) / 100;
+    const total = Math.max(0, subtotal + shippingFee + codCharge + chargedCardSurcharge + chargedGst - discountAmount);
 
     // Calculate tax-inclusive subtotal if needed or just use as is
     // For this template, we'll follow the provided subtotal - discount = total logic
@@ -233,22 +243,48 @@ exports.generateInvoiceHTML = async (orderId) => {
         replacementData = { items, value, parentNumber };
     }
 
+    // Delivered replacement shipments (-REP) of this order, per replaced row (parent_item_id link; old -REP rows
+    // without the link fall back to the product). One order can have several -REP shipments.
     let replacementChildNumber = '';
+    const repNumberByItem = new Map();
+    const repNumberByProduct = new Map();
     if (!isReplacement) {
         try {
             const repRes = await pool.query(
-                `SELECT order_number, status FROM orders
-                 WHERE (parent_order_id = $1 OR original_order_id = $1)
-                   AND (is_replacement = TRUE OR order_number LIKE '%-REP')
-                 ORDER BY created_at DESC LIMIT 1`,
+                `SELECT r.order_number, ri.parent_item_id, ri.product_id
+                 FROM orders r JOIN order_items ri ON ri.order_id = r.id
+                 WHERE (r.parent_order_id = $1 OR r.original_order_id = $1)
+                   AND (r.is_replacement = TRUE OR r.order_number LIKE '%-REP')
+                   AND r.status = 'Delivered'
+                 ORDER BY r.created_at`,
                 [order.id]
             );
-            if (repRes.rows.length > 0) {
-                replacementChildNumber = repRes.rows[0].order_number || '';
-            }
+            repRes.rows.forEach((r) => {
+                if (r.parent_item_id) repNumberByItem.set(String(r.parent_item_id), r.order_number);
+                repNumberByProduct.set(String(r.product_id), r.order_number);
+            });
+            if (repRes.rows.length > 0) replacementChildNumber = repRes.rows[repRes.rows.length - 1].order_number || '';
         } catch (e) {
             console.warn('Error fetching replacement child order number:', e);
         }
+    }
+    const repNumberFor = (item) => repNumberByItem.get(String(item.id)) || repNumberByProduct.get(String(item.product_id)) || replacementChildNumber;
+
+    // One invoice line per product and outcome: units of the same product that were split into separate rows
+    // (e.g. 1 of 3 replaced, the other 2 kept) are combined when they ended the same way
+    const invoiceLines = [];
+    for (const item of activeItems) {
+        const itemStatus = String(item.status || '').trim().toLowerCase();
+        // Only a replacement that reached the customer is "Replaced"; a rejected / QA-failed request means the
+        // customer kept the original product as delivered
+        const isReplaced = itemStatus === 'replaced' || itemStatus === 'replacement delivered';
+        const price = parseFloat(item.price) || 0;
+        const qty = parseInt(item.quantity) || 1;
+        const repNumber = isReplaced ? repNumberFor(item) : '';
+        const key = `${item.product_id}|${price}|${isReplaced}|${repNumber}`;
+        const existing = invoiceLines.find((l) => l.key === key);
+        if (existing) existing.quantity += qty;
+        else invoiceLines.push({ key, name: item.name, price, quantity: qty, isReplaced, repNumber });
     }
 
     // 4. Load the logo and convert to base64
@@ -344,33 +380,23 @@ exports.generateInvoiceHTML = async (orderId) => {
         userAddress: resolvedUserAddress || 'N/A',
         userPhone: resolvedUserPhone,
         paymentMethod: order.payment_method ? order.payment_method.toUpperCase() : 'N/A',
-        items: activeItems.map(item => {
-            const isCancelled = isItemCancelled(item);
-            const isReturned = isItemReturned(item);
-            const itemStatus = String(item.status || '').trim().toLowerCase();
-            const isReplaced = !isCancelled && !isReturned && (
-                itemStatus === 'replaced' ||
-                itemStatus === 'replacement delivered' ||
-                String(order.status || '').toLowerCase() === 'replaced' ||
-                (Boolean(replacementChildNumber) && itemStatus.includes('replace'))
-            );
-            const price = parseFloat(item.price) || 0;
-            const qty = parseInt(item.quantity) || 1;
-            return {
-                name: item.name,
-                price: price.toFixed(2),
-                quantity: qty,
-                total: (price * qty).toFixed(2),
-                isCancelled,
-                isReturned,
-                isReplaced,
-                replacementOrderNumber: isReplaced ? replacementChildNumber : '',
-                isDelivered: !isCancelled && !isReturned && !isReplaced,
-                statusBadge: isCancelled ? 'CANCELLED' : (isReturned ? 'RETURNED' : (isReplaced ? 'REPLACED' : 'DELIVERED'))
-            };
-        }),
-        hasReplacement: Boolean(replacementChildNumber) || rawItems.some(i => (i.status || '').toLowerCase().includes('replace')),
-        replacementChildNumber: replacementChildNumber,
+        // Only kept products are listed (activeItems), so no line is cancelled or returned
+        items: invoiceLines.map((line) => ({
+            name: line.name,
+            price: line.price.toFixed(2),
+            quantity: line.quantity,
+            total: (line.price * line.quantity).toFixed(2),
+            isCancelled: false,
+            isReturned: false,
+            isReplaced: line.isReplaced,
+            replacementOrderNumber: line.repNumber,
+            isDelivered: !line.isReplaced,
+            statusBadge: line.isReplaced ? 'REPLACED' : 'DELIVERED'
+        })),
+        // The "replacement delivered" note only when the invoice lists a replaced product
+        hasReplacement: invoiceLines.some((l) => l.isReplaced),
+        // Every shipment that delivered a listed replacement (the template prints "#{{replacementChildNumber}}")
+        replacementChildNumber: [...new Set(invoiceLines.filter((l) => l.isReplaced && l.repNumber).map((l) => l.repNumber))].join(', #'),
         originalSubtotal: originalSubtotal.toFixed(2),
         hasAdjustments,
         hasCancellationAdjustment,
@@ -388,10 +414,12 @@ exports.generateInvoiceHTML = async (orderId) => {
         discountAmount: discountAmount.toFixed(2),
         hasTax: isGstEnabled && taxAmount > 0,
         taxRate: gstRate,
-        taxAmount: taxAmount.toFixed(2),
+        // GST charged on top (included in the total) vs. GST already included in the product prices (info only)
+        taxAmount: (orderGstAmount > 0 ? chargedGst : taxAmount).toFixed(2),
+        taxIncludedInPrice: !(orderGstAmount > 0),
         hasCardSurcharge: cardSurcharge > 0,
         cardSurchargeRate: cardSurchargeRate,
-        cardSurchargeAmount: cardSurcharge.toFixed(2),
+        cardSurchargeAmount: chargedCardSurcharge.toFixed(2),
         hasCodCharge: codCharge > 0,
         codChargeAmount: codCharge.toFixed(2),
         grandTotal: total.toFixed(2),
@@ -415,8 +443,15 @@ exports.generateInvoiceHTML = async (orderId) => {
             discountAmount: replacementData.value.toFixed(2),
             taxAmount: '0.00',
             grandTotal: '0.00',
+            hasReplacement: false,
         });
     }
+
+    return templateData;
+};
+
+exports.generateInvoiceHTML = async (orderId) => {
+    const templateData = await exports.getInvoiceData(orderId);
 
     // 4. Load and compile the Handlebars template
     const templatePath = path.join(__dirname, '../templates/invoiceTemplate.html');
