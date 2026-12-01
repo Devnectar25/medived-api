@@ -153,7 +153,11 @@
                 {{/if}}
                 <tr><td>Shipping</td><td class="text-right">{{currencySymbol}}{{shippingFee}}</td></tr>
                 {{#if hasTax}}
+                {{#if taxIncludedInPrice}}
+                <tr><td>Incl. GST {{taxRate}}% (included in price)</td><td class="text-right">{{currencySymbol}}{{taxAmount}}</td></tr>
+                {{else}}
                 <tr><td>Tax (GST {{taxRate}}%)</td><td class="text-right">{{currencySymbol}}{{taxAmount}}</td></tr>
+                {{/if}}
                 {{/if}}
                 {{#if hasCardSurcharge}}
                 <tr><td>Card Convenience Fee ({{cardSurchargeRate}}%)</td><td class="text-right">{{currencySymbol}}{{cardSurchargeAmount}}</td></tr>

@@ -323,7 +323,7 @@ exports.requestReturnReplace = async (req, res) => {
         res.status(200).json({ success: true, data: result });
     } catch (error) {
         console.error('[OrderController] requestReturnReplace Error:', error);
-        res.status(500).json({ success: false, message: error.message });
+        res.status(error.statusCode || 500).json({ success: false, message: error.message });
     }
 };
 
