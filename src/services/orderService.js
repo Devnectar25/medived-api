@@ -745,6 +745,8 @@ exports.getCancelledOrders = async (options = {}) => {
                         o.status IN ('CANCEL_REQUESTED', 'Cancelled', 'Refunded', 'Cancellation Requested', 'Returned', 'Received at Homved', 'Return Request Processing', 'Return Approved', 'Return Rejected', 'Return Processing', 'Return Collected', 'Restocked', 'Partially Returning', 'Return Requested')
                         OR o.is_returned_order = TRUE
                         OR o.return_type = 'Return'
+                        OR o.refund_status IN ('Refunded', 'Completed', 'Partially Refunded')
+                        OR o.payment_status IN ('Refunded', 'Partially Refunded')
                         OR EXISTS (
                             SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND (
                                 oi.status IN ('Cancellation Requested', 'CANCEL_REQUESTED', 'Return Requested', 'Return Request Processing', 'Returned', 'Return Approved', 'Refunded', 'Cancelled', 'Received at Homved', 'Restocked', 'Return Processing')
@@ -753,7 +755,9 @@ exports.getCancelledOrders = async (options = {}) => {
                         )
                      )
                      AND (
-                        (LOWER(o.payment_method) != 'cod' AND o.payment_status IN ('Paid', 'Refunded'))
+                        (LOWER(o.payment_method) != 'cod' AND o.payment_status IN ('Paid', 'Refunded', 'Partially Refunded'))
+                        OR o.refund_status IN ('Refunded', 'Completed', 'Partially Refunded')
+                        OR o.payment_status IN ('Refunded', 'Partially Refunded')
                         OR o.is_returned_order = TRUE
                         OR o.return_type = 'Return'
                         OR o.status LIKE 'Return%'
@@ -769,25 +773,25 @@ exports.getCancelledOrders = async (options = {}) => {
                      -- Orders still waiting on an earlier step stay off the desk: unapproved cancellation
                      -- requests, returns awaiting approval / pickup / quality check, and review requests.
                      AND (
-                        o.refund_status IN ('Processing', 'Refunded', 'Completed')
+                        o.refund_status IN ('In-Review', 'Processing', 'Refunded', 'Completed', 'Partially Refunded')
                         OR o.status IN ('Cancelled', 'Partially Cancelled', 'Refunded', 'Returned', 'Return QA Passed', 'Restocked')
                         OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id
                                    AND oi.status IN ('Cancelled', 'Return QA Passed', 'Returned', 'Refunded', 'Restocked'))
                      )
-                     -- Exclude replacement orders from the Refund Desk (handled in Order Management)
+                     -- Exclude pure replacement orders from the Refund Desk (handled in Order Management),
+                     -- but keep mixed orders that also have cancelled, returned, or refunded items.
                      AND (o.is_replacement IS NOT TRUE)
                      AND (o.order_number NOT LIKE '%-REP')
-                     AND (o.return_type != 'Replace' OR o.return_type IS NULL)
-                     AND (o.status NOT LIKE 'Replace%' AND o.status != 'Replaced')
-                     AND NOT EXISTS (
-                         SELECT 1 FROM order_items oi
-                         WHERE oi.order_id = o.id
-                           AND (oi.status LIKE 'Replace%' OR oi.status = 'Replaced')
-                           AND NOT EXISTS (
-                               SELECT 1 FROM order_items oi2
-                               WHERE oi2.order_id = o.id
-                                 AND (oi2.status LIKE 'Return%' OR oi2.status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'Refunded'))
-                           )
+                     AND (
+                         (
+                             (o.return_type != 'Replace' OR o.return_type IS NULL)
+                             AND (o.status NOT LIKE 'Replace%' AND o.status != 'Replaced')
+                         )
+                         OR EXISTS (
+                             SELECT 1 FROM order_items oi2
+                             WHERE oi2.order_id = o.id
+                               AND (oi2.status LIKE 'Return%' OR oi2.status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'Refunded'))
+                         )
                      )`;
 
     if (searchTerm) {
@@ -921,15 +925,17 @@ exports.getCancelledOrdersStats = async () => {
                 ) AND (LOWER(payment_method) != 'cod' OR is_returned_order = TRUE OR return_type = 'Return' OR status LIKE 'Return%' OR status IN ('Returned', 'Refunded', 'Received at Homved', 'Partially Returning'))
                 AND NOT (status IN ('Return Rejected', 'Replace Rejected') AND COALESCE(refund_status, '') NOT IN ('Refunded', 'Completed', 'In-Review'))
                 AND (
-                    refund_status IN ('Processing', 'Refunded', 'Completed')
+                    refund_status IN ('In-Review', 'Processing', 'Refunded', 'Completed')
                     OR status IN ('Cancelled', 'Partially Cancelled', 'Refunded', 'Returned', 'Return QA Passed', 'Restocked')
                     OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = orders.id
                                AND oi.status IN ('Cancelled', 'Return QA Passed', 'Returned', 'Refunded', 'Restocked'))
                 )
                 AND (is_replacement IS NOT TRUE)
                 AND (order_number NOT LIKE '%-REP')
-                AND (return_type != 'Replace' OR return_type IS NULL)
-                AND (status NOT LIKE 'Replace%' AND status != 'Replaced')
+                AND (
+                    ((return_type != 'Replace' OR return_type IS NULL) AND (status NOT LIKE 'Replace%' AND status != 'Replaced'))
+                    OR EXISTS (SELECT 1 FROM order_items oi2 WHERE oi2.order_id = orders.id AND (oi2.status LIKE 'Return%' OR oi2.status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'Refunded')))
+                )
             ) as total_cancelled,
             COUNT(*) FILTER (
                 WHERE (refund_status = 'Pending' OR refund_status IS NULL)
@@ -943,9 +949,11 @@ exports.getCancelledOrdersStats = async () => {
                 )
                 AND (is_replacement IS NOT TRUE)
                 AND (order_number NOT LIKE '%-REP')
-                AND (return_type != 'Replace' OR return_type IS NULL)
-                AND (status NOT LIKE 'Replace%' AND status != 'Replaced')
-                AND ((LOWER(payment_method) != 'cod' AND payment_status IN ('Paid', 'Refunded')) OR is_returned_order = TRUE OR return_type = 'Return' OR status LIKE 'Return%' OR status IN ('Returned', 'Refunded', 'Received at Homved', 'Partially Returning'))
+                AND (
+                    ((return_type != 'Replace' OR return_type IS NULL) AND (status NOT LIKE 'Replace%' AND status != 'Replaced'))
+                    OR EXISTS (SELECT 1 FROM order_items oi2 WHERE oi2.order_id = orders.id AND (oi2.status LIKE 'Return%' OR oi2.status IN ('Cancelled', 'Cancellation Requested', 'CANCEL_REQUESTED', 'Refunded')))
+                )
+                AND ((LOWER(payment_method) != 'cod' AND payment_status IN ('Paid', 'Refunded', 'Partially Refunded')) OR is_returned_order = TRUE OR return_type = 'Return' OR status LIKE 'Return%' OR status IN ('Returned', 'Refunded', 'Received at Homved', 'Partially Returning'))
             ) as pending_refunds
          FROM orders`
     );
@@ -2829,15 +2837,17 @@ exports.withdrawReturnRequest = async (orderId, userId, isAdmin = false, itemIds
             // ── LOGISTICS & NOTIFICATIONS (HOMVED-RR-05, HOMVED-RR-08) ────────
             if (status === 'Return Approved' || status === 'Replace Approved' || status === 'Cancelled' || status === 'Refunded') {
                 try {
-                    // 1. Logistics: Only for Return/Replace Approval (Reverse Pickup)
+                    // 1. Logistics: Only for Return/Replace Approval (Reverse Pickup) — non-blocking so admin UI responds immediately
                     if ((status === 'Return Approved' || status === 'Replace Approved') && itemIds && itemIds.length > 0) {
                         const ids = itemIds.map(i => i.id);
                         const isUuid = typeof ids[0] === 'string' && ids[0].length === 36;
                         const itemsRes = isUuid
-                            ? await client.query(`SELECT * FROM order_items WHERE order_id = $1::uuid AND id = ANY($2::uuid[])`, [orderId, ids])
-                            : await client.query(`SELECT * FROM order_items WHERE order_id = $1::uuid AND product_id = ANY($2::integer[])`, [orderId, ids]);
+                            ? await client.query(`SELECT 1 FROM order_items WHERE order_id = $1::uuid AND id = ANY($2::uuid[]) LIMIT 1`, [orderId, ids])
+                            : await client.query(`SELECT 1 FROM order_items WHERE order_id = $1::uuid AND product_id = ANY($2::integer[]) LIMIT 1`, [orderId, ids]);
                         if (itemsRes.rows.length > 0) {
-                            await dtdcService.createReverseShipment(orderId);
+                            Promise.resolve(dtdcService.createReverseShipment(orderId)).catch((dtdcErr) => {
+                                console.error('[TRIGGER ERROR] Background DTDC reverse shipment failed:', dtdcErr?.message || dtdcErr);
+                            });
                         }
                     }
 
