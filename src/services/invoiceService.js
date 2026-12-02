@@ -82,7 +82,7 @@ const isItemReturnedOrCancelled = (item) => {
 const isInReverseFlow = (status) => {
     if (!status) return false;
     const s = String(status).trim().toLowerCase();
-    if (s === 'delivered' || s === 'replaced' || s === 'replacement delivered') return false;
+    if (s === 'delivered') return false;
     if (s.includes('reject') || s.includes('denied') || s.includes('qa failed')) return false;
     return s.includes('return') || s.includes('refund') || s.includes('replace') || s === 'received at homved' || s === 'restocked';
 };
@@ -105,7 +105,8 @@ exports.isInvoiceEligible = async (order) => {
     if (typeof items === 'string') { try { items = JSON.parse(items); } catch { items = []; } }
 
     // Replacement shipment (-REP order): once it reaches the customer
-    if (order.is_replacement === true) {
+    const isRepOrder = order.is_replacement === true || String(order.order_number || '').endsWith('-REP');
+    if (isRepOrder) {
         return isInvoiceEligibleStatus(order.status) || Boolean(order.delivered_at);
     }
 
@@ -140,9 +141,10 @@ exports.getInvoiceData = async (orderId) => {
         try { rawItems = JSON.parse(rawItems); } catch { rawItems = []; }
     }
     // The invoice covers only the products the customer kept
-    const activeItems = order.is_replacement ? rawItems : rawItems.filter(isKeptForInvoice);
+    const isReplacement = order.is_replacement === true || String(order.order_number || '').endsWith('-REP');
+    const activeItems = isReplacement ? rawItems : rawItems.filter(isKeptForInvoice);
 
-    if (activeItems.length === 0 && !order.is_replacement) {
+    if (activeItems.length === 0 && !isReplacement) {
         throw new Error(`Cannot generate invoice: All items in order #${order.order_number} have been returned or cancelled.`);
     }
 
@@ -200,7 +202,7 @@ exports.getInvoiceData = async (orderId) => {
     // the GST row is informational) − discount. GST and the card surcharge are a share of the products, so
     // when some products were returned/cancelled only the kept products' share is charged; the COD fee is flat.
     const fullItemsSum = rawItems.reduce((sum, item) => sum + ((parseFloat(item.price) || 0) * (parseInt(item.quantity) || 1)), 0);
-    const keptShare = fullItemsSum > 0 && !order.is_replacement ? Math.min(1, activeItemsSum / fullItemsSum) : 1;
+    const keptShare = fullItemsSum > 0 && !isReplacement ? Math.min(1, activeItemsSum / fullItemsSum) : 1;
     const chargedGst = Math.round(orderGstAmount * keptShare * 100) / 100;
     const chargedCardSurcharge = Math.round(cardSurcharge * keptShare * 100) / 100;
     const total = Math.max(0, subtotal + shippingFee + codCharge + chargedCardSurcharge + chargedGst - discountAmount);
@@ -215,7 +217,6 @@ exports.getInvoiceData = async (orderId) => {
 
 
     // ── Replacement (-REP) orders: list the real product value, then deduct it as a free replacement ──
-    const isReplacement = order.is_replacement === true;
     let replacementData = null;
     if (isReplacement) {
         let parentNumber = '';
@@ -237,7 +238,15 @@ exports.getInvoiceData = async (orderId) => {
         const items = (order.items || []).map(item => {
             const unit = parseFloat(item.price) || priceByProduct.get(String(item.product_id)) || 0;
             const qty = parseInt(item.quantity) || 1;
-            return { name: item.name, price: unit.toFixed(2), quantity: qty, total: (unit * qty).toFixed(2), lineTotal: unit * qty };
+            return {
+                name: item.name,
+                price: unit.toFixed(2),
+                quantity: qty,
+                total: (unit * qty).toFixed(2),
+                lineTotal: unit * qty,
+                isDelivered: true,
+                statusBadge: 'DELIVERED'
+            };
         });
         const value = items.reduce((s, i) => s + i.lineTotal, 0);
         replacementData = { items, value, parentNumber };
