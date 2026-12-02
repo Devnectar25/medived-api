@@ -745,7 +745,8 @@ exports.getCancelledOrders = async (options = {}) => {
                         o.status IN ('CANCEL_REQUESTED', 'Cancelled', 'Refunded', 'Cancellation Requested', 'Returned', 'Received at Homved', 'Return Request Processing', 'Return Approved', 'Return Rejected', 'Return Processing', 'Return Collected', 'Restocked', 'Partially Returning', 'Return Requested')
                         OR o.is_returned_order = TRUE
                         OR o.return_type = 'Return'
-                        OR o.refund_status IN ('Refunded', 'Completed')
+                        OR o.refund_status IN ('Refunded', 'Completed', 'Partially Refunded')
+                        OR o.payment_status IN ('Refunded', 'Partially Refunded')
                         OR EXISTS (
                             SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND (
                                 oi.status IN ('Cancellation Requested', 'CANCEL_REQUESTED', 'Return Requested', 'Return Request Processing', 'Returned', 'Return Approved', 'Refunded', 'Cancelled', 'Received at Homved', 'Restocked', 'Return Processing')
@@ -755,7 +756,8 @@ exports.getCancelledOrders = async (options = {}) => {
                      )
                      AND (
                         (LOWER(o.payment_method) != 'cod' AND o.payment_status IN ('Paid', 'Refunded', 'Partially Refunded'))
-                        OR o.refund_status IN ('Refunded', 'Completed')
+                        OR o.refund_status IN ('Refunded', 'Completed', 'Partially Refunded')
+                        OR o.payment_status IN ('Refunded', 'Partially Refunded')
                         OR o.is_returned_order = TRUE
                         OR o.return_type = 'Return'
                         OR o.status LIKE 'Return%'
@@ -771,7 +773,7 @@ exports.getCancelledOrders = async (options = {}) => {
                      -- Orders still waiting on an earlier step stay off the desk: unapproved cancellation
                      -- requests, returns awaiting approval / pickup / quality check, and review requests.
                      AND (
-                        o.refund_status IN ('In-Review', 'Processing', 'Refunded', 'Completed')
+                        o.refund_status IN ('In-Review', 'Processing', 'Refunded', 'Completed', 'Partially Refunded')
                         OR o.status IN ('Cancelled', 'Partially Cancelled', 'Refunded', 'Returned', 'Return QA Passed', 'Restocked')
                         OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id
                                    AND oi.status IN ('Cancelled', 'Return QA Passed', 'Returned', 'Refunded', 'Restocked'))
