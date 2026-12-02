@@ -2829,33 +2829,22 @@ exports.withdrawReturnRequest = async (orderId, userId, isAdmin = false, itemIds
             // ── LOGISTICS & NOTIFICATIONS (HOMVED-RR-05, HOMVED-RR-08) ────────
             if (status === 'Return Approved' || status === 'Replace Approved' || status === 'Cancelled' || status === 'Refunded') {
                 try {
-                    // For Return/Replace, we need to know which items
-                    let affectedItems = [];
-                    if (itemIds && itemIds.length > 0) {
+                    // 1. Logistics: Only for Return/Replace Approval (Reverse Pickup)
+                    if ((status === 'Return Approved' || status === 'Replace Approved') && itemIds && itemIds.length > 0) {
                         const ids = itemIds.map(i => i.id);
                         const isUuid = typeof ids[0] === 'string' && ids[0].length === 36;
-                        let itemsRes;
-                        if (isUuid) {
-                            itemsRes = await client.query(
-                                `SELECT * FROM order_items WHERE order_id = $1::uuid AND id = ANY($2::uuid[])`,
-                                [orderId, ids]
-                            );
-                        } else {
-                            itemsRes = await client.query(
-                                `SELECT * FROM order_items WHERE order_id = $1::uuid AND product_id = ANY($2::integer[])`,
-                                [orderId, ids]
-                            );
+                        const itemsRes = isUuid
+                            ? await client.query(`SELECT * FROM order_items WHERE order_id = $1::uuid AND id = ANY($2::uuid[])`, [orderId, ids])
+                            : await client.query(`SELECT * FROM order_items WHERE order_id = $1::uuid AND product_id = ANY($2::integer[])`, [orderId, ids]);
+                        if (itemsRes.rows.length > 0) {
+                            await dtdcService.createReverseShipment(orderId);
                         }
-                        affectedItems = itemsRes.rows;
                     }
 
-                    // 1. Logistics: Only for Return/Replace Approval (Reverse Pickup)
-                    if ((status === 'Return Approved' || status === 'Replace Approved') && affectedItems.length > 0) {
-                        await dtdcService.createReverseShipment(orderId);
-                    }
-
-                    // 2. Notifications: For all major lifecycle changes
-                    await whatsappService.sendOrderUpdateNotification(order, status);
+                    // 2. Notifications: Non-blocking so admin approve/status updates respond immediately
+                    Promise.resolve(whatsappService.sendOrderUpdateNotification(order, status)).catch((notifyErr) => {
+                        console.error('[TRIGGER ERROR] Background WhatsApp notification failed:', notifyErr?.message || notifyErr);
+                    });
 
                 } catch (triggerError) {
                     console.error('[TRIGGER ERROR] Background automation failed:', triggerError.message);
