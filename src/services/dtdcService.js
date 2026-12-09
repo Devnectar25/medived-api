@@ -9,18 +9,94 @@
 
 const pool = require('../config/db');
 
-// Default DTDC Credentials (can be overridden via environment variables)
-const DTDC_API_KEY = process.env.DTDC_API_KEY || 'ee2b3254c59f462f8bd2f65ff2622c';
-const DTDC_CUSTOMER_CODE = process.env.DTDC_CUSTOMER_CODE || 'GL16207';
-const DTDC_REVERSE_CUSTOMER_CODE = process.env.DTDC_REVERSE_CUSTOMER_CODE || DTDC_CUSTOMER_CODE;
+// DTDC credentials come ONLY from the server's environment variables — never from the code. Without them the
+// server cannot reach DTDC at all, so a copy of this code (a laptop, a test server) can never book a real shipment.
+const DTDC_API_KEY = (process.env.DTDC_API_KEY || '').trim();
+const DTDC_CUSTOMER_CODE = (process.env.DTDC_CUSTOMER_CODE || '').trim();
+const DTDC_REVERSE_CUSTOMER_CODE = (process.env.DTDC_REVERSE_CUSTOMER_CODE || '').trim() || DTDC_CUSTOMER_CODE;
 const DTDC_BASE_URL = process.env.DTDC_BASE_URL || 'https://pxapi.dtdc.in';
 
 const DTDC_TRACK_BASE_URL = process.env.DTDC_TRACK_BASE_URL || 'https://blktracksvc.dtdc.com';
-const DTDC_TRACK_USERNAME = process.env.DTDC_TRACK_USERNAME || 'GL16207_trk_json';
-const DTDC_TRACK_PASSWORD = process.env.DTDC_TRACK_PASSWORD || 'Q1r6I';
+const DTDC_TRACK_USERNAME = (process.env.DTDC_TRACK_USERNAME || '').trim();
+const DTDC_TRACK_PASSWORD = (process.env.DTDC_TRACK_PASSWORD || '').trim();
 
 // In-memory access token cache for tracking
-let cachedTrackingToken = process.env.DTDC_TRACK_ACCESS_TOKEN || 'GL16207_trk_json:db9b48785a778c8b4fa913229f4a6183';
+let cachedTrackingToken = (process.env.DTDC_TRACK_ACCESS_TOKEN || '').trim();
+
+// ── LIVE vs TEST mode ───────────────────────────────────────────────────────────
+// TEST (default): nothing is sent to DTDC. Booking / reverse pickup get a dummy AWB ("TEST7X…" / "TESTREV…"),
+// the label is a dummy PDF and tracking follows the order's own status. No pickup request reaches DTDC, so
+// DTDC never calls about test orders.
+// LIVE: real consignments on the DTDC account — only when the server has BOTH DTDC_MODE=live and the DTDC
+// credentials (DTDC_API_KEY, DTDC_CUSTOMER_CODE) in its environment. Anything missing → TEST mode.
+const DTDC_MODE_LIVE = String(process.env.DTDC_MODE || '').trim().toLowerCase() === 'live';
+const DTDC_LIVE = DTDC_MODE_LIVE && Boolean(DTDC_API_KEY) && Boolean(DTDC_CUSTOMER_CODE);
+console.log(DTDC_LIVE
+    ? `[DTDC] Mode: LIVE — real DTDC bookings (customer ${DTDC_CUSTOMER_CODE})`
+    : DTDC_MODE_LIVE
+        ? '[DTDC] Mode: TEST — DTDC_MODE=live is set but DTDC_API_KEY / DTDC_CUSTOMER_CODE are missing, so no real bookings are made.'
+        : '[DTDC] Mode: TEST — dummy DTDC (no real bookings). Set DTDC_MODE=live and the DTDC credentials on the production server to book real shipments.');
+exports.isLive = () => DTDC_LIVE;
+
+/** AWBs created in test mode (never sent to DTDC) */
+const isTestAwb = (awb) => /^TEST/i.test(String(awb || ''));
+const makeTestAwb = (prefix) => `${prefix}${Date.now().toString().slice(-8)}${Math.floor(Math.random() * 90 + 10)}`;
+
+/** A small 4x6 inch PDF label marked TEST, so the label flow (download / print) can be tried without DTDC */
+function makeTestLabelPdf(lines) {
+    const esc = (t) => String(t).replace(/[\\()]/g, (c) => `\\${c}`).replace(/[^\x20-\x7E]/g, '?');
+    // one line per row from the top of the 288 x 432 pt page; the first line is the large "TEST" heading
+    const text = lines.map((line, i) => `BT /F1 ${i === 0 ? 18 : 11} Tf 20 ${400 - i * 24} Td (${esc(line)}) Tj ET`).join('\n');
+    const objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 288 432] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+        `<< /Length ${Buffer.byteLength(text)} >>\nstream\n${text}\nendstream`,
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets = [];
+    objects.forEach((body, i) => { offsets.push(Buffer.byteLength(pdf)); pdf += `${i + 1} 0 obj\n${body}\nendobj\n`; });
+    const xref = Buffer.byteLength(pdf);
+    pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+    pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    return Buffer.from(pdf, 'latin1');
+}
+
+/** Tracking for a test AWB: built from the order's own status (nothing is read from, or written by, DTDC) */
+async function trackTestShipment(trackingNumber) {
+    const res = await pool.query(
+        `SELECT order_number, status, tracking_number, reverse_tracking_id, delivered_at, updated_at FROM orders
+         WHERE tracking_number = $1 OR reverse_tracking_id = $1 LIMIT 1`,
+        [trackingNumber]
+    );
+    const order = res.rows[0];
+    const status = String(order?.status || '');
+    const isReverse = Boolean(order && order.reverse_tracking_id === trackingNumber);
+    const steps = isReverse
+        ? [['Reverse Pickup Booked', true],
+           ['Picked up from customer', /Collected|In Transit|Received|QA|Refund|Replacement|Replaced/i.test(status)],
+           ['Received at Homved', /Received|QA|Refund|Replacement|Replaced/i.test(status)]]
+        : [['Shipment Booked', true],
+           ['In Transit', /Shipped|Out for Delivery|Delivered|Return|Replace|Received|Refund/i.test(status) || Boolean(order?.delivered_at)],
+           ['Out for Delivery', /Out for Delivery|Delivered|Return|Replace|Received|Refund/i.test(status) || Boolean(order?.delivered_at)],
+           ['Delivered', Boolean(order?.delivered_at) || /^(Delivered|Replaced)$|Return|Replace|Received|Refund/i.test(status)]];
+    const done = steps.filter(([, ok]) => ok).map(([action]) => action);
+    const currentStatus = done[done.length - 1] || 'Shipment Booked';
+    return {
+        success: true,
+        isTest: true,
+        trackingNumber,
+        currentStatus,
+        statusCategory: currentStatus === 'Delivered' ? 'Delivered' : currentStatus === 'Out for Delivery' ? 'Out for Delivery' : (currentStatus === 'Shipment Booked' ? 'Booked' : 'In Transit'),
+        origin: HOMVED_ORIGIN.city,
+        destination: '',
+        bookedDate: '',
+        isDelivered: currentStatus === 'Delivered',
+        timeline: done.slice().reverse().map((action) => ({ action, date: '', time: '', location: '', remarks: 'TEST shipment (not sent to DTDC)' })),
+        raw: null
+    };
+}
 
 // Homved Warehouse / Dispatch Center Origin
 const HOMVED_ORIGIN = {
@@ -147,6 +223,10 @@ const DTDC_TIMEOUT_MS = {
 
 /** fetch() with a hard timeout and a readable error message */
 async function fetchWithTimeout(url, options, timeoutMs, label) {
+    // Safety net: in TEST mode no request may ever reach DTDC, whichever code path asks for it
+    if (!DTDC_LIVE) {
+        throw new Error(`DTDC ${label} blocked: the server is in DTDC TEST mode (set DTDC_MODE=live for real bookings).`);
+    }
     const startedAt = Date.now();
     try {
         const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
@@ -352,6 +432,29 @@ exports.createShipment = async (orderId, packageOptions = {}) => {
         ]
     };
 
+    // TEST mode: no consignment is created at DTDC — a dummy AWB moves the order on exactly like a real one
+    if (!DTDC_LIVE) {
+        const testAwb = makeTestAwb('TEST7X');
+        console.log(`[DTDC][TEST] Dummy shipment for Order ${order.order_number}: ${testAwb} (not sent to DTDC)`);
+        const testUpdate = await pool.query(
+            `UPDATE orders
+             SET tracking_number = $1, logistics_provider = 'DTDC', logistics_status = 'Booked',
+                 status = CASE WHEN status IN ('Pending', 'Confirmed', 'Processing') THEN 'Shipped' ELSE status END,
+                 updated_at = NOW()
+             WHERE id = $2
+             RETURNING *`,
+            [testAwb, orderId]
+        );
+        return {
+            success: true,
+            isTest: true,
+            trackingNumber: testAwb,
+            customerReferenceNumber: order.order_number,
+            order: testUpdate.rows[0],
+            dtdcResponse: { test: true, message: 'TEST mode: shipment not sent to DTDC' }
+        };
+    }
+
     console.log(`[DTDC] Creating shipment for Order ${order.order_number}...`);
 
     const response = await fetchWithTimeout(`${DTDC_BASE_URL}/api/customer/integration/consignment/softdata`, {
@@ -412,6 +515,22 @@ exports.getShippingLabel = async (trackingNumber) => {
         throw new Error(`Tracking number "${trackingNumber}" is a temporary placeholder. Please click "Ship with DTDC" first to generate an official DTDC AWB consignment.`);
     }
 
+    // TEST mode (or a dummy AWB from testing): a dummy label, DTDC is not contacted
+    if (!DTDC_LIVE || isTestAwb(trackingNumber)) {
+        const orderRes = await pool.query(
+            `SELECT order_number FROM orders WHERE tracking_number = $1 OR reverse_tracking_id = $1 LIMIT 1`,
+            [trackingNumber]
+        );
+        return makeTestLabelPdf([
+            'TEST LABEL - NOT REAL',
+            `AWB: ${trackingNumber}`,
+            `Order: ${orderRes.rows[0]?.order_number || '-'}`,
+            `From: ${HOMVED_ORIGIN.name}, ${HOMVED_ORIGIN.city}`,
+            'DTDC test mode: nothing was booked with DTDC.',
+            'Do not hand this parcel to DTDC.',
+        ]);
+    }
+
     const url = `${DTDC_BASE_URL}/api/customer/integration/consignment/shippinglabel/stream?reference_number=${encodeURIComponent(trackingNumber)}&label_code=SHIP_LABEL_4X6&label_format=pdf`;
     
     console.log(`[DTDC] Requesting shipping label for AWB: ${trackingNumber}`);
@@ -442,6 +561,12 @@ exports.getShippingLabel = async (trackingNumber) => {
 exports.trackShipment = async (trackingNumber) => {
     if (!trackingNumber) {
         throw new Error('Tracking number is required for tracking');
+    }
+
+    // TEST mode (or a dummy AWB from testing): tracking follows the order's status; DTDC is not contacted and
+    // the order is never changed from here
+    if (!DTDC_LIVE || isTestAwb(trackingNumber)) {
+        return trackTestShipment(trackingNumber);
     }
 
     const trackUrl = `${DTDC_TRACK_BASE_URL}/dtdc-api/rest/JSONCnTrk/getTrackDetails`;
@@ -698,6 +823,28 @@ exports.createReverseShipment = async (orderId, packageOptions = {}) => {
             }
         ]
     };
+
+    // TEST mode: no reverse pickup is booked at DTDC (no pickup agent is sent to the customer)
+    if (!DTDC_LIVE) {
+        const testAwb = makeTestAwb('TESTREV');
+        console.log(`[DTDC][TEST] Dummy reverse pickup for Order ${order.order_number}: ${testAwb} (not sent to DTDC)`);
+        const testUpdate = await pool.query(
+            `UPDATE orders
+             SET reverse_tracking_id = $1, logistics_provider = 'DTDC', logistics_status = 'Reverse Pickup Scheduled', updated_at = NOW()
+             WHERE id = $2
+             RETURNING *`,
+            [testAwb, orderId]
+        );
+        return {
+            success: true,
+            isTest: true,
+            reverseTrackingNumber: testAwb,
+            isForwardAccountFallback: false,
+            customerReferenceNumber: `${order.order_number}-REV`,
+            order: testUpdate.rows[0],
+            dtdcResponse: { test: true, message: 'TEST mode: reverse pickup not sent to DTDC' }
+        };
+    }
 
     console.log(`[DTDC] Creating REVERSE shipment for Order ${order.order_number} (Customer Code: ${DTDC_REVERSE_CUSTOMER_CODE})...`);
 
