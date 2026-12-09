@@ -141,6 +141,21 @@ function formatTitleCase(str) {
  * - Intelligently splits street address into address_line_1 (max 38 chars) & address_line_2 (max 38 chars)
  * - Formats city and state in Title Case
  */
+/** 10-digit Indian mobile number (starts with 6-9), or '' when the number is missing / not a real mobile */
+function normalizeIndianMobile(raw) {
+    const digits = String(raw || '').replace(/[^0-9]/g, '').replace(/^(91|0)(?=[6-9]\d{9}$)/, '');
+    return /^[6-9]\d{9}$/.test(digits) && !/^(\d)\1{9}$/.test(digits) ? digits : '';
+}
+
+/** Refuse a DTDC booking without the customer's real mobile number (otherwise DTDC calls Homved) */
+function requireCustomerPhone(details, order) {
+    if (!details.phone) {
+        const err = new Error(`Customer mobile number is missing or invalid for order ${order.order_number}. Add the customer's 10-digit mobile number to their profile before booking with DTDC — otherwise the DTDC agent cannot reach the customer and calls Homved.`);
+        err.statusCode = 400;
+        throw err;
+    }
+}
+
 function sanitizeDTDCAddress(order) {
     let rawAddress = (order.full_address || '').trim();
     let recipientName = (order.customer_name || '').trim();
@@ -166,7 +181,9 @@ function sanitizeDTDCAddress(order) {
     }
 
     const finalName = formatTitleCase(recipientName || order.fullname || 'Customer').slice(0, 40) || 'Customer';
-    const destPhone = (order.customer_phone || '9999999999').replace(/[^0-9]/g, '').slice(-10) || '9999999999';
+    // The customer's real mobile number (no dummy fallback): DTDC's delivery / pickup agent calls this number.
+    // A made-up number made DTDC call Homved instead, so a booking without a valid number is refused (see below).
+    const destPhone = normalizeIndianMobile(order.customer_phone);
     const destPincode = (order.postal_code || '').toString().trim();
 
     let cleanStreet = rawAddress || 'Customer Address';
@@ -330,6 +347,7 @@ exports.createShipment = async (orderId, packageOptions = {}) => {
 
     // Destination details sanitization for DTDC
     const destDetails = sanitizeDTDCAddress(order);
+    requireCustomerPhone(destDetails, order);
 
     if (!destDetails.pincode) {
         throw new Error('Destination pincode is missing for this order.');
@@ -742,6 +760,7 @@ exports.createReverseShipment = async (orderId, packageOptions = {}) => {
 
     // Customer is origin for reverse pickup
     const pickupDetails = sanitizeDTDCAddress(order);
+    requireCustomerPhone(pickupDetails, order);
 
     if (!pickupDetails.pincode || pickupDetails.pincode.length !== 6) {
         throw new Error('Customer pickup pincode is missing or invalid for reverse shipment.');
